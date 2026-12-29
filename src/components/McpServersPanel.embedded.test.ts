@@ -53,6 +53,7 @@ function render(embedded: boolean, cards = false, hideHosted = false) {
 /** useState order in McpServersPanel: the server whose sign-in is open, then its flow. */
 const SIGNING_IN = 6;
 const SIGN_IN_FLOW = 7;
+const SIGN_INS_LOCKED = 16;
 
 beforeEach(() => {
   vi.stubGlobal("window", {});
@@ -65,6 +66,19 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Your MCP servers inside the Apps pop-up", () => {
+  it("says why URL servers are signed out when the app could not read its saved keys", () => {
+    fixture.seeded[SIGN_INS_LOCKED] = "keys";
+    const html = render(false);
+    expect(html).toContain("Sign-ins are locked: the app couldn&#x27;t read its saved keys this launch.");
+    expect(html).toContain("Locked: saved sign-ins couldn&#x27;t be read");
+    fixture.seeded[SIGN_INS_LOCKED] = "read";
+    const unreadable = render(false);
+    expect(unreadable).toContain("Saved sign-ins couldn&#x27;t be read just now. Restart the app.");
+    expect(unreadable).not.toContain("saved keys");
+    delete fixture.seeded[SIGN_INS_LOCKED];
+    expect(render(false)).not.toContain("Locked: saved sign-ins");
+  });
+
   it("lists each server with Test, Edit and an on/off switch, plus one Add MCP server", () => {
     const html = render(true);
     expect(html).toContain("Your MCP servers");
@@ -114,7 +128,7 @@ describe("Your MCP servers inside the Apps pop-up", () => {
     const html = render(true);
     expect(html).toContain(`data-hosted-server="${app.id}"`);
     expect(html).toContain(`Disconnect ${app.label}`);
-    expect(html).toContain("Bot access");
+    expect(html).toContain('data-mcp-access="business"');
   });
 
   it.each(HOSTED_MCP_APPS)("does not brand an unrelated endpoint just because its name is $id", (app) => {

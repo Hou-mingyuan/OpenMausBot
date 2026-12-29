@@ -91,6 +91,15 @@ test("a link to a picture, video or audio file, or a chat player's link, also op
   assert.equal(mediaLink("https://example.com/watch?v=1"), false);
 });
 
+test("a link whose percent-encoding is malformed answers false instead of throwing", () => {
+  const { menu } = harness();
+  assert.equal(mediaLink(`${CLOUD}/api/attachments/%E0%A4%A`), false);
+  assert.equal(mediaLink(`${CLOUD}/api/attachments/%zz`), false);
+  const items = labels(menu({ linkURL: `${CLOUD}/api/attachments/%E0%A4%A` }));
+  assert.equal(items[0], "Copy Link");
+  assert.equal(items.includes("Open in Default App"), false);
+});
+
 test("an editable field and a spelling mistake keep the existing menu", () => {
   const { calls, menu } = harness();
   const editable = menu({ isEditable: true, editFlags: { ...editFlags, canCopy: true, canPaste: true } });
@@ -236,4 +245,32 @@ test("names stay inside the folder and away from Windows device names", () => {
   assert.equal(mediaCopyName('a<b>:"c|?*.jpg', ".jpg"), "abc.jpg");
   assert.equal(savedName(downloadItem({ filename: "report.pdf", mime: "application/pdf" })), "report.pdf");
   assert.equal(savedName(downloadItem({ filename: "", mime: "image/png" })), "download.png");
+});
+
+test("opening and saving chat pictures use the original while Copy Image stays on the page", () => {
+  for (const [original, suffix] of [
+    [`${CLOUD}/api/attachments/shot.png`, "?side=288"],
+    [`${CLOUD}/api/threads/t1/messages/m1/image`, "?side=768"],
+    [`${CLOUD}/api/threads/t1/messages/m1/file?preview=1&ref=4`, "&side=288"],
+  ]) {
+    const { calls, menu } = harness();
+    const items = menu({ mediaType: "image", hasImageContents: true, srcURL: original + suffix });
+    click(items, "Copy Image");
+    click(items, "Save Image As…");
+    click(items, "Open in Default App");
+    assert.deepEqual(calls, [["copyImageAt", 12, 34], ["download", original, "save"], ["download", original, "open"]]);
+  }
+});
+
+test("unrelated side parameters stay intact", () => {
+  for (const srcURL of [
+    "https://other.example/api/attachments/shot.png?side=288",
+    `${CLOUD}/other.png?side=288`,
+    `${CLOUD}/api/threads/t1/messages/m1/file?media=abc&side=288`,
+    `${CLOUD}/api/attachments/shot.png?side=left`,
+  ]) {
+    const { calls, menu } = harness();
+    click(menu({ mediaType: "image", srcURL }), "Open in Default App");
+    assert.deepEqual(calls, [["download", srcURL, "open"]]);
+  }
 });

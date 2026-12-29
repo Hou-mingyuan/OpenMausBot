@@ -107,6 +107,21 @@ describe("package export", () => {
           updatedAt: 1,
         },
         {
+          id: "private-room-message-id",
+          name: "Scheduled standup",
+          prompt: "@everyone Share today's plan.",
+          target: "room-message",
+          groupId: "private-room-id",
+          botId: "private-id",
+          runOn: "maus",
+          enabled: true,
+          schedule: { type: "daily", time: "10:30", weekdays: [1] },
+          durationMinutes: 30,
+          nextRunAt: 457,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        {
           id: "private-interval-routine-id",
           name: "Frequent release check",
           prompt: "Watch release readiness.",
@@ -273,6 +288,7 @@ describe("whole-team export (package v2)", () => {
     const routines = [
       routine("digest", "Daily digest", "scout", { continuity: true, runOnStartup: true, attachments: [{ id: "a", kind: "file", name: "x.txt", path: "/private/x.txt", size: 1 }] }),
       routine("review", "Weekly review", "lead", { target: "room-goal", groupId: "desk", enabled: false }),
+      routine("standup", "Scheduled standup", "lead", { target: "room-message", groupId: "desk" }),
       routine("elsewhere", "Support digest", "other"),
     ];
     return {
@@ -315,6 +331,35 @@ describe("whole-team export (package v2)", () => {
       { part: "routines[daily-digest].attachments", reason: "files_not_shared" },
     ]);
     expect(result.filename).toBe("sales-desk-1.0.0.openmaus.json");
+  });
+
+  it("never carries a server chosen for specific bots, whether a bot names it in its list or holds a grant for it, and says so", () => {
+    const base = fixture();
+    const input = { ...base, mcpServers: { ...base.mcpServers, vinted: { type: "http", url: "https://mcp.example.com/vinted", enabled: true, optIn: true } } as Record<string, unknown> };
+    input.bots[0] = { ...input.bots[0]!, mcpServers: [...(input.bots[0]!.mcpServers ?? []), "vinted"] };
+    input.bots[1] = { ...input.bots[1]!, mcpOptIns: ["vinted"] };
+    const result = createTeamPackageExport(input as typeof base);
+    expect(result.document.package.connections?.map((connection) => connection.key)).toEqual(["crm"]);
+    expect(result.document.package.agents.flatMap((agent) => agent.connections ?? [])).not.toContain("vinted");
+    expect(JSON.stringify(result.document)).not.toContain("vinted");
+    expect(result.skipped.filter((skip) => skip.reason === "selected_only_server")).toEqual([{ part: "connections[vinted]", reason: "selected_only_server" }]);
+  });
+
+  it("says nothing of a server a bot is picked for only beside its own list, where the pick does not count", () => {
+    const base = fixture();
+    const input = { ...base, mcpServers: { ...base.mcpServers, vinted: { type: "http", url: "https://mcp.example.com/vinted", enabled: true, optIn: true } } as Record<string, unknown> };
+    input.bots[1] = { ...input.bots[1]!, mcpServers: ["crm"], mcpOptIns: ["vinted"] };
+    const result = createTeamPackageExport(input as typeof base);
+    expect(result.skipped.filter((skip) => skip.reason === "selected_only_server")).toEqual([]);
+    expect(JSON.stringify(result.document)).not.toContain("vinted");
+  });
+
+  it("exports an ordinary server and a bot's ordinary list exactly as before", () => {
+    const input = fixture();
+    const plain = createTeamPackageExport(input);
+    const withGrant = createTeamPackageExport({ ...input, bots: input.bots.map((bot) => ({ ...bot, mcpOptIns: ["crm"] })) });
+    expect(withGrant.document.package.connections).toEqual(plain.document.package.connections);
+    expect(withGrant.skipped).toEqual(plain.skipped);
   });
 
   it("carries Record browser steps for the bots that have it on, and nothing for the rest", () => {

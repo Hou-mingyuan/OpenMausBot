@@ -1,20 +1,22 @@
 // A bot's page in the chat, artifact-style: its version stepper, Point, Share, Open in new tab and Full screen.
+import { cloudEntry } from "@/lib/cloud-entry";
 import { useStoreDispatch } from "@/state/store-select";
 import { createContext, useCallback, useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowUpRight, Check, ChevronLeft, ChevronRight, Copy, Crosshair, Download, Globe, Loader2, Lock, Maximize2, Pin, PinOff, Share2, Trash2, X } from "lucide-react";
 
-import { openExternalLink } from "@/lib/app-links";
 import { cn } from "@/lib/cn";
 import { useCopyFeedback } from "@/lib/copy-text";
 import { t } from "@/lib/i18n";
 import { useAdvancedMode } from "@/lib/interface-mode";
+import { usePageOpener } from "@/lib/page-open";
 import { serverErrorText } from "@/lib/server-error";
 import { addPointedChip, usePointedChips } from "@/lib/pointed-chips";
+import { browserPicksFor } from "@/lib/browser-picks";
 import { latestWebPanels, setWebPanels, useWebPanels } from "@/lib/web-panel-preferences";
 import { findPinnedPage, MAX_WEB_PANELS, togglePinnedPage, type PinnedChatPage } from "@/lib/web-panels";
 import type { AppDocument, AppPayload } from "../../../shared/app";
-import { marksMessage, pointMessage, readPointEvent, type PointMark, type PointSelectionState } from "../../../shared/app-frame/point";
+import { marksMessage, POINT_LIMITS, pointMessage, readPointEvent, type PointMark, type PointSelectionState } from "../../../shared/app-frame/point";
 import type { PublishedPageCard, PublishedPageVisibility } from "../../../shared/published-page";
 import { canonicalDownloadFilename } from "../AttachmentPreview";
 import { appDownloadPath, publishAppPage, unpublishPage } from "./app-api";
@@ -168,7 +170,7 @@ export function usePagePoint(args: { frame(): HTMLIFrameElement | null | undefin
       const { threadId, appId, rev, title, ready } = latest.current;
       if (!ready) return;
       if (heard.kind === "selection") return setSelection(heard.state);
-      if (addPointedChip(threadId, { appId, rev, title, ...heard.part })) pickedAny.current = true;
+      if (addPointedChip(threadId, { appId, rev, title, ...heard.part }, POINT_LIMITS.perMessage - browserPicksFor(threadId).length)) pickedAny.current = true;
       else set(false);
     };
     const onKey = (event: KeyboardEvent) => {
@@ -236,6 +238,7 @@ export interface PageToolsProps {
 
 /** The card's toolbar: ‹ v2 › and Updated on the left; Point, Share, Open in new tab and Full screen on the right. */
 export function PageToolbar({ version, point, share, save, ready, fullScreen, room, pin, saveApp, className }: PageToolsProps & { className?: string }) {
+  const openPage = usePageOpener();
   const label = version.latest ? t("chat.preview.version", { n: version.rev + 1 }) : t("chat.preview.versionOf", { n: version.rev + 1, count: version.last + 1 });
   const busy = share.share.kind === "busy", owner = share.visibility === "owner";
   return (
@@ -277,11 +280,11 @@ export function PageToolbar({ version, point, share, save, ready, fullScreen, ro
           aria-label={t("chat.preview.save")} title={t("chat.preview.save")}>
           {save.busy ? <Loader2 size={15} className="animate-spin" /> : <Download size={15} />}
         </button>
-        <button type="button" className={TOOL} disabled={!share.url} onClick={() => share.url && void openExternalLink(share.url)}
+        <button type="button" className={TOOL} disabled={!share.url} onClick={() => share.url && openPage(share.url)}
           aria-label={t("chat.preview.openTab")} title={share.url ? t("chat.preview.openTab") : t("chat.preview.openTabNeedsLink")}>
           <ArrowUpRight size={15} />
         </button>
-        <button type="button" className={TOOL} onClick={fullScreen.toggle} aria-pressed={fullScreen.open}
+        <button type="button" className={TOOL} onClick={fullScreen.toggle} aria-pressed={fullScreen.open} {...(fullScreen.open ? { "data-page-close": "" } : {})}
           aria-label={fullScreenLabel(fullScreen)} title={fullScreenLabel(fullScreen)}>
           {fullScreen.open ? <X size={16} /> : <Maximize2 size={14} />}
         </button>
@@ -295,6 +298,7 @@ export function PageToolbar({ version, point, share, save, ready, fullScreen, ro
 /** Under the toolbar: the public link with Copy, Update link and Unpublish once shared, or why sharing failed; the Point
  * hint. */
 export function PageNotes({ version, point, share, save, room, className }: Pick<PageToolsProps, "version" | "point" | "share" | "save" | "room"> & { className?: string }) {
+  const openPage = usePageOpener();
   const dispatch = useStoreDispatch();
   const { state: copied, copy } = useCopyFeedback(share.url ?? "");
   const state = share.share, owner = share.visibility === "owner";
@@ -304,7 +308,7 @@ export function PageNotes({ version, point, share, save, room, className }: Pick
       <div key="link" data-page-link className="flex min-w-0 flex-wrap items-center gap-2 rounded-2xl bg-inset px-3 py-2 text-[13px]">
         {owner ? <Lock size={14} className="shrink-0 text-ink-tertiary" aria-hidden="true" /> : <Globe size={14} className="shrink-0 text-ink-tertiary" aria-hidden="true" />}
         <span className="shrink-0 font-medium text-ink">{share.again ? t("chat.preview.updatedLink") : t(owner ? "chat.page.ownerPublished" : "chat.preview.published")}</span>
-        <a href={share.url} dir="ltr" onClick={(event) => { event.preventDefault(); void openExternalLink(share.url!); }}
+        <a href={share.url} dir="ltr" onClick={(event) => { event.preventDefault(); openPage(share.url!); }}
           className="min-w-0 flex-1 truncate text-accent-text hover:underline">{share.url}</a>
         <button type="button" onClick={copy} className={cn(ASK_CHIP, ASK_CHIP_IDLE)}>
           {copied === "copied" ? <Check size={14} /> : <Copy size={14} />}{t(copied === "copied" ? "chat.page.copied" : "chat.page.copyLink")}
@@ -334,7 +338,7 @@ export function PageNotes({ version, point, share, save, room, className }: Pick
       <div key="refused" role="alert" className="flex items-center gap-2 rounded-2xl bg-inset px-3 py-2 text-[13px] text-ink-secondary">
         <span dir="auto" className="min-w-0 flex-1">{state.text}</span>
         {state.card?.upgrade && window.ogb?.cloudAccount && !window.ogb.remoteClient?.active && (
-          <button type="button" className={ASK_PRIMARY_BUTTON} onClick={() => dispatch({ type: "openCloudAdd", source: "app_pages" })}>{t("chat.page.morePages")}</button>
+          <button type="button" className={ASK_PRIMARY_BUTTON} ref={cloudEntry.pages} onClick={() => dispatch({ type: "openCloudAdd", source: "app_pages" })}>{t("chat.page.morePages")}</button>
         )}
       </div>,
     );
@@ -369,11 +373,14 @@ export function PageFullScreen(props: PageToolsProps & {
   close(): void;
   /** Open in this pane, leaving the message box usable, rather than over the whole window. */
   pane?: HTMLElement | null;
-  /** Text the person selected in the page, to cite it: never in a room. */
+  /** Text the person selected in the page, to cite it. */
   onSelection?(selection: AppSelection | null): void;
   onDraft?(text: string): void;
+  /** A page from the reply: it keeps the chat's ground here too. */
+  onChat?: boolean;
 }) {
   const { point, close, pane } = props;
+  const escape = () => { if (point.pointing) point.stop(); else close(); };
   const closer = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -387,23 +394,34 @@ export function PageFullScreen(props: PageToolsProps & {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [point, close, pane]);
-  useEffect(() => { closer.current?.querySelector<HTMLButtonElement>("[aria-pressed=true]")?.focus(); }, []);
+  // The keyboard lands on the way out, not on whichever toggle happens to be on.
+  useEffect(() => { closer.current?.querySelector<HTMLButtonElement>("[data-page-close]")?.focus(); }, []);
+  const dialog = useRef<HTMLDivElement | null>(null);
+  // Over the whole window, Tab stays in the page's dialog: off its last stop it comes back to its first, and back.
+  const wrap = (to: "first" | "last") => {
+    const stops = Array.from(dialog.current?.querySelectorAll<HTMLElement>("button:not([disabled]), a[href], input, select, textarea, iframe, [tabindex]:not([tabindex='-1'])") ?? [])
+      .filter((element) => !element.hasAttribute("data-focus-wrap"));
+    (to === "first" ? stops[0] : stops.at(-1))?.focus();
+  };
   return createPortal(
-    <div {...(pane ? { role: "region", "data-page-pane": props.doc.messageId } : { role: "dialog", "aria-modal": true })}
+    <div ref={dialog} {...(pane ? { role: "region", "data-page-pane": props.doc.messageId } : { role: "dialog", "aria-modal": true })}
       aria-label={props.title} data-page-fullscreen={props.doc.messageId}
       className={cn(pane ? "absolute inset-x-0 top-0 z-[1] bottom-[var(--page-pane-bottom,0px)] pt-[var(--glass-top,0px)]" : "fixed inset-0 z-50",
         "flex flex-col bg-panel")}>
+      {!pane && <span tabIndex={0} data-focus-wrap="start" aria-hidden="true" onFocus={() => wrap("last")} />}
       <div ref={closer} className="flex flex-col gap-2 border-b border-hairline/40 px-4 pb-3 pt-3">
         <div className="truncate text-[15px] font-semibold text-ink" title={props.title}><bdi dir="auto">{props.title}</bdi></div>
         <PageToolbar {...props} />
         <PageNotes version={props.version} point={point} share={props.share} save={props.save} room={props.room} />
       </div>
-      <div className={cn("relative min-h-0 flex-1 bg-app", point.pointing && "ring-2 ring-inset ring-accent/60")}>
+      {/* The ground the page had where it came from: the chat's, with its margins, for a page in the reply; the card's for a card. */}
+      <div className={cn("relative min-h-0 flex-1", props.onChat ? "bg-app px-4 pt-4" : "bg-composer", point.pointing && "ring-2 ring-inset ring-accent/60")}>
         <AppFrame doc={props.doc} botId={props.botId} threadId={props.threadId} title={props.title} height={600} handle={props.handle}
-          onHeight={() => {}} onProblem={() => {}} onTeardownRequested={close} fill
+          onHeight={() => {}} onProblem={() => {}} onTeardownRequested={close} fill onEscape={escape} {...(props.onChat ? { onChat: true } : {})}
           {...(props.onSelection ? { onSelection: props.onSelection } : {})}
           {...(props.onDraft ? { onDraft: props.onDraft } : {})} />
       </div>
+      {!pane && <span tabIndex={0} data-focus-wrap="end" aria-hidden="true" onFocus={() => wrap("first")} />}
     </div>,
     pane ?? document.body,
   );

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { chatUserContent } from "./drivers/chat-images.ts";
-import { extractReplayImages, extractSteerImages, extractTurnImages, nativeClips, REPLAYED_IMAGE_NOTE, turnMedia, videoFramesWithin } from "./turn-images.ts";
+import { conversationImage, extractReplayImages, extractSteerImages, extractTurnImages, nativeClips, REPLAYED_IMAGE_NOTE, turnMedia, videoFramesWithin } from "./turn-images.ts";
 import { videoFrameImages } from "./turn-video.ts";
 
 vi.mock("./turn-video.ts", async (original) => {
@@ -210,6 +210,23 @@ describe("turn image admission", () => {
     expect(extractTurnImages(source, { attachmentsDir: root })).toEqual({ text: source, images: [], videos: [] });
   });
 
+  it("lets a bot read a stored image only when its conversation carries it", () => {
+    const root = store();
+    const orb = image(root, 0);
+    const elsewhere = image(root, 1);
+    const symlinked = join(root, `${IDS[2]}.png`);
+    symlinkSync(image(store("-target"), 3), symlinked);
+    const outside = image(store("-outside"), 4);
+    const carried = new Set([`${IDS[0]}.png`, `${IDS[2]}.png`, `${IDS[4]}.png`]);
+    const inConversation = (name: string) => carried.has(name);
+
+    expect(conversationImage(orb, inConversation, root)).toBe(orb);
+    // Another conversation's upload, a link with an upload's name, and a file outside the store.
+    expect(conversationImage(elsewhere, inConversation, root)).toBeNull();
+    expect(conversationImage(symlinked, inConversation, root)).toBeNull();
+    expect(conversationImage(outside, inConversation, root)).toBeNull();
+  });
+
   it("resolves a steer's texts one by one and keeps its images in order", () => {
     const root = store();
     const first = image(root, 0, ".png", 5);
@@ -228,6 +245,15 @@ describe("turn image admission", () => {
       ],
     });
     expect(extractSteerImages(["just text"], { attachmentsDir: root })).toEqual({ texts: ["just text"], images: [] });
+  });
+
+  it("refuses a steer that carries a video, on its own or beside a picture", () => {
+    const root = store();
+    const picture = `<attached-image path="${image(root, 0, ".png", 4)}" name="a.png" />`;
+    const clip = `<attached-file path="${video(root, 1, ".mp4", 8)}" name="clip.mp4" />`;
+    expect(extractSteerImages([clip], { attachmentsDir: root })).toBeNull();
+    expect(extractSteerImages([`${picture}\n\n${clip}`], { attachmentsDir: root })).toBeNull();
+    expect(extractSteerImages([picture, clip], { attachmentsDir: root })).toBeNull();
   });
 
   it("gives up on a steer whose images together would not fit one turn", () => {
@@ -273,12 +299,6 @@ describe("turn image admission", () => {
     expect(result.transcript[0]!.text).toBe(`login fails, see screenshot\n\n${REPLAYED_IMAGE_NOTE}\n\n${tag(0).replace("<attached-image", "<attached-file")}`);
     expect(REPLAYED_IMAGE_NOTE).toMatch(/earlier/i);
     expect(result.transcript[2]!.text).toBe("A");
-  });
-
-  it("keeps a current turn's own images unmarked", () => {
-    const root = store();
-    const result = extractTurnImages(`look\n\n<attached-image path="${image(root, 0)}" name="0.png" />`, { attachmentsDir: root });
-    expect(result.text).toBe(`look\n\n<attached-file path="${join(root, `${IDS[0]}.png`)}" name="0.png" />`);
   });
 
   it("stops at the first replayed message whose images no longer fit", () => {
@@ -345,14 +365,29 @@ describe("native video clips", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("reserves Antigravity media space for current images before replaying the newest history", () => {
+    const root = folder();
+    try {
+      const earlier = IDS.map(id => png(root, `${id}.png`, 5 * MiB));
+      const transcript = earlier.map(file => ({ role: "user" as const, text: `<attached-image path="${file.path}" name="e.png" />` }));
+      const options = { attachmentsDir: root, driverKind: "antigravityAgent" as const };
+      const replay = extractReplayImages(transcript, [], options);
+      expect(replay.images.map(item => item.path)).toEqual(earlier.slice(-3).map(item => item.path));
+      expect(replay.transcript.slice(0, 2)).toEqual(transcript.slice(0, 2));
+      expect(extractReplayImages(transcript, [image(9 * MiB)], options).images).toHaveLength(2);
+      expect(extractReplayImages(transcript, [image(9 * MiB + 1)], options).images).toHaveLength(1);
+      expect(extractReplayImages(transcript, [], { ...options, driverKind: "codex" }).images).toHaveLength(5);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("leaves out replayed pictures that would push a turn with a clip past the request's budget", () => {
     const root = folder();
     try {
       const earlier = png(root, `${IDS[0]}.png`, 5 * MiB);
       const transcript = [{ role: "user" as const, text: `earlier\n\n<attached-image path="${earlier.path}" name="e.png" />` }];
-      expect(extractReplayImages(transcript, [], { attachmentsDir: root }, [clip(12 * MiB)]).images).toEqual([earlier]);
+      expect(extractReplayImages(transcript, [], { attachmentsDir: root }, [clip(12 * MiB)]).images).toEqual([{ ...earlier, source: "replay" }]);
       expect(extractReplayImages(transcript, [image(8 * MiB)], { attachmentsDir: root }, [clip(12 * MiB)]).images).toEqual([]);
-      expect(extractReplayImages(transcript, [image(8 * MiB)], { attachmentsDir: root }).images).toEqual([earlier]);
+      expect(extractReplayImages(transcript, [image(8 * MiB)], { attachmentsDir: root }).images).toEqual([{ ...earlier, source: "replay" }]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

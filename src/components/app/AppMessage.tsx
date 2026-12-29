@@ -1,28 +1,34 @@
 import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
+import { Maximize2, X } from "lucide-react";
 import type { Message } from "@/state/store";
 import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { t } from "@/lib/i18n";
 import { cn } from "@/lib/cn";
 import type { AppDocument, AppPayload } from "../../../shared/app";
-import { appBlockedLine } from "./app-blocked";
+import { appBlockedLine, appLiveHeldLine } from "./app-blocked";
 import { APP_FRAME_LIMITS } from "../../../shared/app-frame/bridge";
 import { AppDocumentError, fetchAppDocument, type AppFetchFailure } from "./app-api";
-import { APP_POOL_LIMITS, useAppPoolSlot, type AppPool } from "./app-pool";
+import { APP_POOL_LIMITS, fitAppPool, useAppPoolSlot, type AppPool } from "./app-pool";
 import { AppDone, AppHeader, AppInfo, AppOpenButton, AppPlaceholder, AppStrip, APP_SURFACE, PageCardFooter } from "./AppChrome";
 import { AppFrame, type AppFrameHandle, type AppFrameProblem } from "./AppFrame";
+import { afterLoadDrawn, FIT_FRAME, fitOpenClass, FitSkeleton, useFitGutter, useHoldReadingPlace, useRowWidth } from "./FitPage";
+import { currentFitLook, fitHeightKey, fitHeights } from "./fit-heights";
 import type { AppSelection } from "./app-frame-host";
 import { PageCitationButton } from "../CitationUI";
-import { appendComposerDraft, appendDraftAttachments } from "@/lib/drafts";
+import { addCitationToDraft, appendComposerDraft } from "@/lib/drafts";
 import { returnFocusToComposer } from "../AskCard";
 import { useCanWriteIn } from "@/lib/cloud-guest";
 import { closePage, onPageOpened, openPage, openPageFor } from "@/lib/open-page";
 import { useSaveAsApp } from "./SaveAsApp";
+import { PAGE_IN_REPLY_MAX_HEIGHT, PAGE_IN_REPLY_START_HEIGHT } from "../../../shared/app-frame/page-rules";
 import { PAGE_HEIGHT, PAGE_PREVIEW_HEIGHT, PageFullScreen, PageNotes, PagePaneContext, PageToolbar, usePagePin, usePagePoint, usePageSave, usePageShare, usePageVersion } from "./PageTools";
 
 const WIDTH = "max-w-[760px]";
 const CARD_WIDTH = "max-w-[560px]";
 const CARD_TITLE = "truncate px-5 pt-5 text-[17px] font-semibold leading-6 text-ink";
 const CARD_TITLE_HEIGHT = 44;
+/** How long a loaded page that has not said its size is waited for before it goes in at PAGE_IN_REPLY_START_HEIGHT. */
+const FIT_QUIET_MS = 800;
 const DOC_REUSE_MS = 60_000;
 
 const heights = new Map<string, number>();
@@ -42,6 +48,7 @@ function rememberHeading(key: string, opens: boolean) {
 
 export function forgetAppRows(): void {
   heights.clear();
+  fitHeights.clear();
   headings.clear();
   docs.clear();
 }
@@ -74,10 +81,11 @@ function useAutoMount(botId: string, threadId: string | undefined, messageId: st
   });
 }
 
-export function AppMessage({ botId, botName, threadId, message, pool, room }: {
+export function AppMessage({ botId, botName, threadId, groupId, message, pool, room }: {
   botId: string;
   botName: string;
   threadId?: string;
+  groupId?: string;
   message: Message;
   pool?: AppPool;
   /** Shown in a room: view-only. */
@@ -89,17 +97,18 @@ export function AppMessage({ botId, botName, threadId, message, pool, room }: {
       ? <div className="chat-text w-fit max-w-[min(42rem,78%)] rounded-2xl bg-card px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-ink">{message.text}</div>
       : null;
   }
-  return <AppRow botId={botId} botName={botName} threadId={threadId} message={message} payload={payload} pool={pool} room={room} />;
+  return <AppRow botId={botId} botName={botName} threadId={threadId} groupId={groupId} message={message} payload={payload} pool={pool} room={room} />;
 }
 
 type Loaded =
   | { key: string; doc: AppDocument; failure?: undefined }
   | { key: string; doc?: undefined; failure: AppFetchFailure };
 
-function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
+function AppRow({ botId, botName, threadId, groupId, message, payload, pool, room }: {
   botId: string;
   botName: string;
   threadId: string;
+  groupId?: string;
   message: Message;
   payload: AppPayload;
   pool?: AppPool;
@@ -110,43 +119,62 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
   const page = payload.source === "html";
   const version = usePageVersion(payload);
   const rev = page ? version.rev : payload.rev ?? 0;
-  const bordered = payload.border !== false;
+  const fit = page && payload.fit === true && !room;
+  const bordered = payload.border !== false && !fit;
   const docKey = payload.doc ? `${message.id}:${payload.doc}:${rev}` : "";
   const [height, setHeight] = useState(() => heights.get(`${message.id}:${rev}`) ?? heights.get(`${message.id}:${rev - 1}`) ?? payload.height
-    ?? (page ? PAGE_HEIGHT.start : APP_FRAME_LIMITS.defaultHeight));
+    ?? (fit ? PAGE_IN_REPLY_START_HEIGHT : page ? PAGE_HEIGHT.start : APP_FRAME_LIMITS.defaultHeight));
   const [infoOpen, setInfoOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [reload, setReload] = useState(0);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [fetching, setFetching] = useState(false);
   const [problem, setProblem] = useState<AppFrameProblem | null>(null);
-  // Text the person selected in the page, to cite in the composer as chat text is; never in a room.
+  // Text the person selected in the page, to cite in the composer as chat text is (pages only in rooms).
   const [selection, setSelection] = useState<AppSelection | null>(null);
   const [heading, setHeading] = useState<{ key: string; opens: boolean | null } | null>(null);
   const yourAccess = useStoreSelector((state) => state?.bots?.find((candidate) => candidate.id === botId)?.yourAccess);
   const canWrite = useCanWriteIn(threadId, yourAccess) !== false;
+  const canCite = Boolean(canWrite && (!room || (page && groupId)));
   const frame = useRef<AppFrameHandle | null>(null);
   const wide = useRef<AppFrameHandle | null>(null);
   const [fullScreen, setFullScreen] = useState(false);
   // A page is a compact card where it has somewhere to open: the chat's page pane, or over the window in a room.
   const paneSlot = useContext(PagePaneContext);
   const pane = page && !room ? paneSlot : null;
-  const compact = Boolean(pane) || (page && Boolean(room));
+  const compact = !fit && (Boolean(pane) || (page && Boolean(room)));
   const paneOpen = Boolean(pane && fullScreen);
   const row = useRef<HTMLDivElement | null>(null);
+  // A page in the reply opens at the height its frame said in this browser for the same page, width, theme and text
+  // size (fit-heights.ts), until its frame says it again. Nothing else is trusted for it: the bot's height is only what
+  // the unseen frame loads at.
+  const sizeKey = `${message.id}:${rev}`;
+  const [reportedKey, setReportedKey] = useState(() => (!fit && heights.has(sizeKey) ? sizeKey : null));
+  const reported = reportedKey === sizeKey;
+  /** Whether the frame in the row now has said its size: one that is gone cannot say it anew for another width or look. */
+  const [frameSaid, setFrameSaid] = useState(false);
+  const rowWidth = useRowWidth(row, fit);
+  const reserved = fit && !(reported && frameSaid) && rowWidth !== null && docKey ? fitHeights.get(fitHeightKey(docKey, rowWidth, currentFitLook())) : undefined;
+  // A page whose size is known (seen here before, said by its frame, or a new version of a page already in) is shown at
+  // once at that size. One whose size nothing knows takes no room until its frame says it, then goes in once at its
+  // size, like a new message.
+  const sizeKnown = !fit || reported || reserved !== undefined || heights.has(`${message.id}:${rev - 1}`);
+  const gutter = useFitGutter(row, fit);
+
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
-  const auto = useAutoMount(botId, threadId, message.id) && !collapsed && Boolean(docKey);
+  // A page in the reply always draws itself when it comes into view, so it is never an "Open app" hole.
+  const auto = (useAutoMount(botId, threadId, message.id) || fit) && !collapsed && Boolean(docKey);
   const evict = useCallback(async () => {
     await frame.current?.teardown();
     frame.current = null;
   }, []);
-  const slot = useAppPoolSlot({ key: `${threadId}:${message.id}`, target: row, auto, evict, held: paneOpen, ...(pool ? { pool } : {}) });
-
+  const slot = useAppPoolSlot({ key: `${threadId}:${message.id}`, target: row, auto, evict, held: paneOpen, ...(pool ? { pool } : fit ? { pool: fitAppPool } : {}), ...(fit ? { scrollerMarginPx: APP_POOL_LIMITS.fitMarginPx } : {}) });
+  const shownHeight = reserved ?? (sizeKnown ? height : 0);
   const wanted = slot.live && docKey ? `${docKey}:${reload}` : "";
   useEffect(() => {
     if (!wanted) return;
@@ -178,13 +206,32 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
   }, [wanted, docKey, reload, threadId, message.id, evict, page, version.latest, rev]);
 
   useEffect(() => {
-    if (!slot.live) setLoaded(null);
+    if (slot.live) return;
+    setLoaded(null);
+    setFrameSaid(false);
   }, [slot.live]);
 
   const onHeight = useCallback((next: number) => {
     heights.set(`${message.id}:${rev}`, next);
-    if (mounted.current) setHeight(next);
-  }, [message.id, rev]);
+    // The frame is as wide as its row: the height holds for this width.
+    const width = row.current?.clientWidth;
+    if (fit && docKey && width) fitHeights.set(fitHeightKey(docKey, width, currentFitLook()), next);
+    if (mounted.current) { setHeight(next); setReportedKey(`${message.id}:${rev}`); setFrameSaid(true); }
+  }, [message.id, rev, fit, docKey]);
+  // A page that never says its size still goes in, at its starting height, once loaded, drawn and quiet for
+  // FIT_QUIET_MS: its helper often says the size just after the load, and going in early would show it at the starting
+  // height and then move everything below it a second time.
+  // Each load counts afresh: a frame that loads again (its page went somewhere) starts the count again.
+  const [loadedAt, setLoadedAt] = useState<{ key: string; n: number } | null>(null);
+  const onLoaded = useCallback(() => { setLoadedAt((was) => ({ key: sizeKey, n: (was?.n ?? 0) + 1 })); }, [sizeKey]);
+  useEffect(() => {
+    if (!fit || sizeKnown || loadedAt?.key !== sizeKey) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = afterLoadDrawn(() => {
+      timer = setTimeout(() => { if (mounted.current) setReportedKey(sizeKey); }, FIT_QUIET_MS);
+    });
+    return () => { stop(); clearTimeout(timer); };
+  }, [fit, sizeKnown, loadedAt, sizeKey]);
   const arrived = Boolean(wanted) && loaded?.key === wanted;
   const onHeading = useCallback((next: boolean | null) => {
     if (!arrived) return;
@@ -219,7 +266,7 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
   const save = usePageSave(threadId, message.id, payload.title);
   const pin = usePagePin({ botId, threadId, messageId: message.id }, payload.title);
   const saveApp = useSaveAsApp({ botId, threadId, messageId: message.id }, room || !page || !payload.doc);
-  const tools = { version, point, share, save, room, pin, saveApp, ready: pointReady, fullScreen: { open: fullScreen, pane: Boolean(pane), toggle: () => { point.stop(); setFullScreen((open) => !open); } } };
+  const tools = { version, point, share, save, room, pin, saveApp, ready: pointReady, fullScreen: { open: fullScreen, pane: Boolean(pane), toggle: () => { point.stop(); setSelection(null); setFullScreen((open) => !open); } } };
 
   const reloadNow = () => {
     setProblem(null);
@@ -258,6 +305,7 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
       return blocked.reason === "signed-out" ? { text, action: { label: t("app.strip.signInAction"), onClick: signIn } } : { text };
     }
     if (payload.blocked) return { text: appBlockedLine(payload.blocked, serverName) };
+    if (payload.live && payload.liveHeld) return { text: appLiveHeldLine(payload.liveHeld, botName) };
     return null;
   })();
 
@@ -286,7 +334,37 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
   const titled = compact && opens === false;
   // The compact card clips the page at its natural size, so it reads as a preview of the real thing.
   const previewHeight = height + (titled ? CARD_TITLE_HEIGHT : 0);
-  const boxHeight = compact ? Math.min(previewHeight, PAGE_PREVIEW_HEIGHT) : height;
+  const boxHeight = compact ? Math.min(previewHeight, PAGE_PREVIEW_HEIGHT) : shownHeight;
+  const revealed = !fit || sizeKnown;
+  useHoldReadingPlace(row, fit && rowWidth !== null ? boxHeight : null);
+  // Closing the page puts the keyboard on its open button, unless it has moved on: to the message box, or to another page.
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    const closed = wasOpen.current && !fullScreen;
+    wasOpen.current = fullScreen;
+    if (closed && fit && document.activeElement === document.body) row.current?.querySelector<HTMLButtonElement>("[data-page-open]")?.focus({ preventScroll: true });
+  }, [fullScreen, fit]);
+  const frameEl = current ? (
+    <AppFrame
+      key={loaded!.key}
+      doc={current}
+      botId={botId}
+      threadId={threadId}
+      title={payload.title}
+      // A frame of no size is never drawn by the browser, so a page held at 0 still loads in a frame of its starting size.
+      height={shownHeight || height || PAGE_IN_REPLY_START_HEIGHT}
+      handle={frame}
+      onHeight={onHeight}
+      {...(fit ? { onLoaded, ...(!room && !fullScreen && !point.pointing ? { onOpen: tools.fullScreen.toggle } : {}) } : {})}
+      {...(compact ? { onHeading } : {})}
+      onProblem={setProblem}
+      onTeardownRequested={onTeardownRequested}
+      {...(page ? { maxHeight: fit ? PAGE_IN_REPLY_MAX_HEIGHT : PAGE_HEIGHT.cap } : {})}
+      {...(fit ? { fit: true } : {})}
+      {...(canCite ? { onSelection: setSelection } : {})}
+      {...onDraft}
+    />
+  ) : null;
   const body = collapsed ? null : fullScreen && current ? (
     <div data-app-box className={cn("relative w-full", bordered && !compact && "border-t border-ink/[0.08]")} style={{ height: boxHeight }}>
       {compact
@@ -296,29 +374,17 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
   ) : noPage ? (
     message.text ? <div dir="auto" className={cn("line-clamp-6 whitespace-pre-wrap text-[13px] leading-[18px] text-ink-secondary", compact ? "px-4 pt-3" : bordered ? "px-4 pb-3" : "pb-2")}>{message.text}</div> : null
   ) : (
-    <div data-app-box className={cn("relative w-full", compact && "overflow-hidden", bordered && !compact && "border-t border-ink/[0.08]", point.pointing && "ring-2 ring-inset ring-accent/60")}
+    <div data-app-box className={cn("relative w-full", (compact || fit) && "overflow-hidden", bordered && !compact && "border-t border-ink/[0.08]", point.pointing && "ring-2 ring-inset ring-accent/60")}
       // The keyboard must not reach a preview that is covered: by the settling cover, or in a room by the card's opener.
       inert={(compact && Boolean(current) && (Boolean(room) || undecided) && !point.pointing) || undefined}
       style={{ height: boxHeight }}>
       {titled && <div data-page-title title={payload.title} className={CARD_TITLE}><bdi dir="auto">{payload.title}</bdi></div>}
-      {current ? (
-        <AppFrame
-          key={loaded!.key}
-          doc={current}
-          botId={botId}
-          threadId={threadId}
-          title={payload.title}
-          height={height}
-          handle={frame}
-          onHeight={onHeight}
-          {...(compact ? { onHeading } : {})}
-          onProblem={setProblem}
-          onTeardownRequested={onTeardownRequested}
-          {...(page ? { maxHeight: PAGE_HEIGHT.cap } : {})}
-          {...(!room ? { onSelection: setSelection } : {})}
-          {...onDraft}
-        />
-      ) : (
+      {fit ? (
+        frameEl ? (
+          // Until its size is known the frame loads unseen and out of the keyboard's reach, in a box of no height.
+          <div data-page-frame inert={!revealed || undefined} className={cn(FIT_FRAME, "absolute inset-x-0 top-0", revealed ? "opacity-100" : "pointer-events-none opacity-0")}>{frameEl}</div>
+        ) : shownHeight > 0 ? <FitSkeleton /> : null
+      ) : frameEl ?? (
         <AppPlaceholder height={boxHeight - (titled ? CARD_TITLE_HEIGHT : 0)} loading={slot.live} open={slot.live ? undefined : reloadNow} />
       )}
       {undecided && (
@@ -377,6 +443,21 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
           {payload.done && <AppDone done={payload.done} bordered />}
           {strip && <AppStrip text={strip.text} action={strip.action} bordered />}
         </div>
+      ) : fit ? (
+        <div data-app-fit className="group/fit relative w-full">
+          {reopen}
+          {body}
+          {current && !point.pointing && (
+            <button type="button" data-page-open onClick={tools.fullScreen.toggle} aria-pressed={fullScreen}
+              aria-label={t(pane ? (fullScreen ? "chat.preview.closePage" : "chat.preview.openPage") : (fullScreen ? "chat.preview.exitFullScreen" : "chat.preview.fullScreen"))}
+              title={t(pane ? (fullScreen ? "chat.preview.closePage" : "chat.preview.openPage") : (fullScreen ? "chat.preview.exitFullScreen" : "chat.preview.fullScreen"))}
+              className={fitOpenClass(gutter)}>
+              {fullScreen ? <X aria-hidden="true" size={16} /> : <Maximize2 aria-hidden="true" size={15} />}
+            </button>
+          )}
+          {payload.done && <AppDone done={payload.done} bordered={false} />}
+          {strip && <AppStrip text={strip.text} action={strip.action} bordered={false} />}
+        </div>
       ) : (
         <div className={cn(bordered ? APP_SURFACE : "w-full")}>
           <AppHeader
@@ -398,17 +479,22 @@ function AppRow({ botId, botName, threadId, message, payload, pool, room }: {
           {strip && <AppStrip text={strip.text} action={strip.action} bordered={bordered} />}
         </div>
       )}
-      {!room && canWrite && (
+      {page && fullScreen && current && (
+        <PageFullScreen {...tools} title={payload.title} doc={current} botId={botId} threadId={threadId} handle={wide} close={() => { point.stop(); setSelection(null); setFullScreen(false); }} pane={pane} {...(fit ? { onChat: true } : {})}
+          {...(canCite ? { onSelection: setSelection } : {})} {...onDraft} />
+      )}
+      {canCite && (
         <PageCitationButton
           selection={!point.pointing && selection ? { text: selection.text, point: { left: selection.left, top: selection.bottom + 8 } } : null}
-          source={{ ownerType: "bot", ownerId: botId, threadId, messageId: message.id }}
-          onAdd={(citation) => appendDraftAttachments(`bot:${botId}:${threadId}`, [citation])}
+          source={room && groupId
+            ? { ownerType: "group", ownerId: groupId, threadId, messageId: message.id }
+            : { ownerType: "bot", ownerId: botId, threadId, messageId: message.id }}
+          onAdd={(citation, send) => {
+            addCitationToDraft(room && groupId ? `group:${groupId}:${threadId}` : `bot:${botId}:${threadId}`, citation, send);
+            if (!pane) { setSelection(null); setFullScreen(false); }
+          }}
           onDismiss={() => setSelection(null)}
         />
-      )}
-      {page && fullScreen && current && (
-        <PageFullScreen {...tools} title={payload.title} doc={current} botId={botId} threadId={threadId} handle={wide} close={() => { point.stop(); setFullScreen(false); }} pane={pane}
-          {...(!room ? { onSelection: setSelection } : {})} {...onDraft} />
       )}
     </div>
   );

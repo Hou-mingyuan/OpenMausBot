@@ -8,6 +8,7 @@ import { LIVE_STANDBY_IDLE_SECONDS_MAX, LIVE_STANDBY_IDLE_SECONDS_MIN } from "..
 import { LiveCallBusyError, type LiveCallController } from "../live-call-controller.ts";
 import { LIVE_CODEX_REFUSAL } from "../live-access.ts";
 import { RELAY_POLL_MS } from "../live-fish.ts";
+import { companionDeviceId } from "../request-credentials.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
 
 export interface LiveRouteDeps {
@@ -16,7 +17,7 @@ export interface LiveRouteDeps {
   deviceRevoked?: (device: string) => void;
   resolveTarget(botId: string, threadId: string | undefined): { botId: string; botName: string; threadId: string } | null;
   settings(): LiveSettings;
-  saveSettings(patch: { provider?: LiveProvider; azureEndpoint?: string; azureDeployment?: string; customEndpoint?: string; customModel?: string; voice?: string; geminiVoice?: string; geminiModel?: string; readTypedReplies?: boolean; idleMinutes?: number; standby?: boolean; standbyIdleSeconds?: number; historyMessages?: number; historyMessageChars?: number; historyTotalChars?: number }): Promise<LiveSettings>;
+  saveSettings(patch: { provider?: LiveProvider; azureEndpoint?: string; azureDeployment?: string; customEndpoint?: string; customModel?: string; voice?: string; geminiVoice?: string; geminiModel?: string; readTypedReplies?: boolean; freeTalk?: boolean; idleMinutes?: number; standby?: boolean; standbyIdleSeconds?: number; historyMessages?: number; historyMessageChars?: number; historyTotalChars?: number }): Promise<LiveSettings>;
   /** A running relayed (Fish Audio, Gemini or ElevenLabs) call's relay, only for the token its start answered with. */
   fishRelay(sessionId: string, token: string): { receive(events: LiveFishRelayEvent[], from?: number): void; poll(waitMs: number): Promise<{ commands: LiveFishRelayCommand[]; closed: boolean }> } | null;
 }
@@ -30,6 +31,8 @@ const sessionBody = z.object({
   client: z.enum(["desktop", "web", "ios", "android"]),
   // The relayed sessions a phone app runs itself (Gemini Live); a phone that sends none keeps being sent to the desktop app.
   relays: z.array(z.enum(["gemini"])).max(4).optional(),
+  // The client can run a Gemini call that only hears and speaks the bot's replies with the read-aloud voice.
+  verbatim: z.literal(true).optional(),
 }).strict();
 const endBody = z.object({ callId: z.string().min(1).max(120) }).strict();
 const relayMs = z.number().finite().min(0).max(86_400_000);
@@ -63,6 +66,7 @@ const settingsBody = z.object({
   // "" goes back to the default model.
   geminiModel: z.string().trim().max(80).transform((name) => name.replace(/^models\//, "")).refine((name) => name === "" || parseGeminiLiveModel(name) !== undefined).optional(),
   readTypedReplies: z.boolean().optional(),
+  freeTalk: z.boolean().optional(),
   idleMinutes: z.number().int().min(1).max(60).optional(),
   standby: z.boolean().optional(),
   standbyIdleSeconds: z.number().int().min(LIVE_STANDBY_IDLE_SECONDS_MIN).max(LIVE_STANDBY_IDLE_SECONDS_MAX).optional(),
@@ -71,14 +75,8 @@ const settingsBody = z.object({
   historyTotalChars: z.number().int().min(500).max(60_000).optional(),
 }).strict();
 
-const DEVICE_ID = /^[\w-]{1,128}$/;
-
-/** The companion sends its own id for the phone that authenticated, never one the phone chose. */
-function companionDevice(req: IncomingMessage): string | undefined {
-  if (req.headers["x-openmausbot-companion"] !== "1") return undefined;
-  const device = req.headers["x-openmausbot-companion-device"];
-  return typeof device === "string" && DEVICE_ID.test(device) ? device : undefined;
-}
+const companionDevice = (req: IncomingMessage): string | undefined =>
+  req.headers["x-openmausbot-companion"] === "1" ? companionDeviceId(req.headers) : undefined;
 
 async function bodyOf(req: IncomingMessage, readBody: RouteContext["readBody"]): Promise<unknown> {
   try {
@@ -100,7 +98,7 @@ export function createLiveRoutes(deps: LiveRouteDeps): RouteHandler {
       try {
         const device = companionDevice(req);
         const started = await deps.calls.start({ auth, ...(device ? { device } : {}), ...target, client: parsed.data.client, ...(parsed.data.sdp ? { sdp: parsed.data.sdp } : {}),
-          ...(parsed.data.relays ? { relays: parsed.data.relays } : {}) });
+          ...(parsed.data.relays ? { relays: parsed.data.relays } : {}), ...(parsed.data.verbatim ? { verbatim: true } : {}) });
         return json(res, 201, { call: started.call, transport: started.fish ?? started.gemini ?? started.elevenlabs ?? { type: "webrtc", sdp: started.sdp } });
       } catch (error) {
         if (error instanceof LiveCallBusyError) return json(res, 409, { error: error.message, activeCall: error.call });

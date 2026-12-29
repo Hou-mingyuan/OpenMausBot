@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 
 import { webhookVisible } from "../bot-visibility.ts";
-import type { RequestAuth } from "../request-auth.ts";
+import { fromPairedDevice, type RequestAuth } from "../request-auth.ts";
 import { webhookCredential } from "../webhook-ingress.ts";
 import type { WebhookManager } from "../webhooks.ts";
 import { PASS, type RouteContext, type RouteHandler } from "./table.ts";
@@ -12,9 +12,17 @@ export interface WebhookRouteDeps {
   webhooks: WebhookManager;
   ingress: () => { available: boolean; baseUrl: string; error?: string };
   visible: (auth: RequestAuth) => { everything: boolean; bot(id: string): boolean; group(id: string): boolean };
+  /** On a team, the person a webhook made by this request is the work of. */
+  maker?: (auth: RequestAuth) => string | undefined;
 }
 
-export function createWebhookRoutes({ webhooks, ingress, visible }: WebhookRouteDeps): RouteHandler {
+/** What the owner's paired phone may send to make or change a webhook: the fields the desktop's own editor sends. A room
+ * webhook, a payload filter and a delivery mode stay with a bot in chat or the computer. */
+const PAIRED_DEVICE_WEBHOOK_FIELDS: ReadonlySet<string> = new Set(["name", "prompt", "botId", "runOn", "enabled", "verificationPending", "eventTypes", "maxPendingRuns"]);
+const pairedDeviceWebhookViolation = (body: unknown) =>
+  !body || typeof body !== "object" || Array.isArray(body) ? "body" : Object.keys(body).find((key) => !PAIRED_DEVICE_WEBHOOK_FIELDS.has(key)) ?? null;
+
+export function createWebhookRoutes({ webhooks, ingress, visible, maker }: WebhookRouteDeps): RouteHandler {
   const withCredential = (webhook: { endpointId: string }, secret: string) => {
     const status = ingress();
     return { ingress: status, credential: webhookCredential(status.baseUrl, webhook.endpointId, secret) };
@@ -28,10 +36,12 @@ export function createWebhookRoutes({ webhooks, ingress, visible }: WebhookRoute
     }
     if (path === "/api/webhooks" && method === "POST") {
       const body = await readBody(req);
+      const refused = fromPairedDevice(req, auth) ? pairedDeviceWebhookViolation(body) : null;
+      if (refused) return json(res, 403, { error: `${refused} is set on your computer` });
       // Security: on a Team Cloud an admin may not see another person's own MausBot; a webhook into it is answered
       // exactly as one into a bot that does not exist.
       if (body && typeof body === "object" && !Array.isArray(body) && !webhookVisible(body, visible(auth))) body.botId = randomUUID();
-      const created = webhooks.create(body);
+      const created = webhooks.create(body, maker?.(auth));
       return json(res, 201, { webhook: created.webhook, ...withCredential(created.webhook, created.secret) });
     }
     const match = path.match(/^\/api\/webhooks\/([\w-]+)(?:\/(rotate|test|address))?$/);
@@ -55,7 +65,23 @@ export function createWebhookRoutes({ webhooks, ingress, visible }: WebhookRoute
       return json(res, 200, { webhook: current.webhook, ...withCredential(current.webhook, current.secret) });
     }
     if (!match[2] && method === "PATCH") {
-      const webhook = webhooks.update(id, await readBody(req));
+      const patch = await readBody(req);
+      const refused = fromPairedDevice(req, auth) ? pairedDeviceWebhookViolation(patch) : null;
+      if (refused) return json(res, 403, { error: `${refused} is set on your computer` });
+      const asked = patch && typeof patch === "object" && !Array.isArray(patch) ? patch as Record<string, unknown> : null;
+      // Security: the same rule as POST, on the webhook this patch would leave behind. Re-pointing one at a bot or a
+      // room this viewer cannot see is answered as for a webhook that does not exist, and nothing is changed.
+      if (known && asked) {
+        // Trimmed the way the manager trims before it stores, so a padded id is judged as the id it becomes.
+        const cleaned = (value: unknown) => (typeof value === "string" ? value.trim() : value);
+        const next = { botId: cleaned(asked.botId ?? known.botId), groupId: cleaned(asked.groupId === undefined ? known.groupId : asked.groupId) };
+        if (!webhookVisible(next, visible(auth))) return json(res, 404, { error: "no such webhook" });
+      }
+      // Taken over as a routine is (routes/routines.ts): one that is nobody's, or whose maker lost the bot, is theirs once
+      // they write its instructions, and nobody's when they only turn it on.
+      const barred = webhooks.barred(id), person = maker?.(auth);
+      const takes = person && asked && "prompt" in asked && (barred || webhooks.work(id)?.maker === null);
+      const webhook = webhooks.update(id, patch, takes ? person : barred && asked?.enabled === true ? null : undefined);
       return webhook ? json(res, 200, { webhook }) : json(res, 404, { error: "no such webhook" });
     }
     if (!match[2] && method === "DELETE") {

@@ -95,7 +95,7 @@ export function hmacKey(secret: string, usage: "sign" | "verify" = "verify"): Pr
   return pending;
 }
 
-function base64Url(bytes: ArrayBuffer) {
+export function base64Url(bytes: ArrayBuffer) {
   return btoa(String.fromCharCode(...new Uint8Array(bytes))).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
@@ -557,7 +557,7 @@ async function expireEvents(env: Env, now: number) {
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO event_drops (installation_id, composio_trigger_id, reason, dropped, last_dropped_at)
-       SELECT installation_id, composio_trigger_id, 'expired', COUNT(*), ?2 FROM events
+       SELECT installation_id, composio_trigger_id, 'expired', COUNT(*), ?2 FROM events INDEXED BY events_received_idx
        WHERE received_at < ?1 AND acked_at IS NULL AND composio_trigger_id IS NOT NULL AND kind IN ('message', 'test')
        GROUP BY installation_id, composio_trigger_id
        ON CONFLICT (installation_id, composio_trigger_id, reason) DO UPDATE SET
@@ -565,7 +565,7 @@ async function expireEvents(env: Env, now: number) {
     ).bind(cutoff, now),
     env.DB.prepare(
       `INSERT INTO app_event_days (day, installation_id, expired)
-       SELECT ?2, installation_id, COUNT(*) FROM events
+       SELECT ?2, installation_id, COUNT(*) FROM events INDEXED BY events_received_idx
        WHERE received_at < ?1 AND acked_at IS NULL AND kind IN ('message', 'test')
        GROUP BY installation_id
        ON CONFLICT (day, installation_id) DO UPDATE SET expired = expired + excluded.expired`,
@@ -581,7 +581,9 @@ async function sweepIdleInstallations(env: Env, now: number) {
   const { results } = await env.DB.prepare(
     `SELECT b.installation_id, b.composio_trigger_id,
        (SELECT COUNT(*) FROM trigger_bindings o
-        WHERE o.composio_trigger_id = b.composio_trigger_id AND o.installation_id != b.installation_id AND o.disabled_at IS NULL) AS shared
+        JOIN installations oi ON oi.id = o.installation_id
+        WHERE o.composio_trigger_id = b.composio_trigger_id AND o.installation_id != b.installation_id AND o.disabled_at IS NULL
+          AND COALESCE(oi.events_polled_at, (SELECT MAX(c.created_at) FROM trigger_bindings c WHERE c.installation_id = oi.id)) >= ?1) AS shared
      FROM trigger_bindings b JOIN installations i ON i.id = b.installation_id
      WHERE b.disabled_at IS NULL AND b.swept_at IS NULL
        AND COALESCE(i.events_polled_at, (SELECT MAX(c.created_at) FROM trigger_bindings c WHERE c.installation_id = i.id)) < ?1

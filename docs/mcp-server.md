@@ -65,12 +65,15 @@ client:
 
    If the desktop selected a fallback port, replace `8799` with the port shown
    in Settings. Copy the returned `token`; the pairing code is single-use.
-3. Pin that same port and token in the MCP configuration:
+3. Put the token in the MCP configuration. While the app runs it records the
+   port it bound in `listen-url.json` in its data folder, so `openmausbot mcp`
+   follows a port that moves without probing. For a named local environment,
+   also set `OMB_DATA_DIR` to that environment's folder, or pin the port with
+   `OMB_PORT` / `OPENMAUSBOT_URL`:
 
    ```json
    "env": {
      "ELECTRON_RUN_AS_NODE": "1",
-     "OMB_PORT": "8799",
      "OPENMAUSBOT_TOKEN": "omb_sess_..."
    }
    ```
@@ -113,11 +116,11 @@ fallback when another local process already owns port 8799.
 
 Set `OMB_PORT` to force one local port, or `OPENMAUSBOT_URL` to use an explicit HTTP(S) origin. Plain HTTP is
 accepted only for loopback and private networks (LAN addresses, Tailscale, `*.local`); anything else needs HTTPS. An optional
-`OPENMAUSBOT_TOKEN` is sent as a bearer token for authenticated reverse proxies. When a token is set, an
-explicit `OPENMAUSBOT_URL` or `OMB_PORT` is required so the credential is never sent while probing unrelated
-local ports. `OPENMAUSBOT_MCP_TIMEOUT_MS` can set an HTTP timeout between 1,000 and 120,000 milliseconds.
-In packaged builds, `OPENMAUSBOT_TOKEN` is required for mutating tools as
-described above; it is not a generic reverse-proxy secret.
+`OPENMAUSBOT_TOKEN` is sent as a bearer token for authenticated reverse proxies. With a token, the client never probes
+ports: it uses `OPENMAUSBOT_URL` or `OMB_PORT`, or else the loopback port the running app recorded in `listen-url.json`
+in its data folder (a file only the person can write), after a health check that carries no token.
+`OPENMAUSBOT_MCP_TIMEOUT_MS` can set an HTTP timeout between 1,000 and 120,000 milliseconds. In packaged builds, `OPENMAUSBOT_TOKEN` is required for
+mutating tools as described above; it is not a generic reverse-proxy secret.
 
 ## Tools
 
@@ -146,6 +149,65 @@ cancellation is honored while a tool is waiting.
 `_`): sending again with the same id returns the first send's receipt instead of a second message. They
 return the stored message's `messageId` and `at`, or `queued: true` when the message waits behind the turn
 running there.
+
+## Route an external chat to a bot task
+
+Suppose two rooms are both named "Support". Give each room its own task so a change to the bot's
+selected task cannot redirect a message. Check the sender's permissions on every event. Key the
+binding by provider, account, conversation kind, stable conversation ID and bot ID. Separate tasks
+organize history. Use separate bots and permissions where rooms must not share access.
+
+For a new binding, persist a unique creation ID, then call `create_task` with these arguments.
+
+```json
+{
+  "target_type": "bot",
+  "target_id": "bot-1",
+  "title": "Support A",
+  "send_id": "bridge-create-0001"
+}
+```
+
+Creating a task also selects it. Save the returned `task.taskId` (here `task-23`) with the binding.
+If the server returns `retryWarning`, reconcile the task before trying to create it again.
+If a saved task is missing, stop and repair the binding. Falling back to the selected task could
+route the message to the other room.
+
+For each incoming event, save a distinct `send_id` with the event before calling `send_bot_message`.
+Use the same ID and arguments if that event is redelivered or the request loses its response.
+
+```json
+{
+  "bot_id": "bot-1",
+  "task_id": "task-23",
+  "text": "Which items are still open?",
+  "send_id": "bridge-event-0042"
+}
+```
+
+Keep the receipt with the event. For the first `wait_for_conversation`, pass the receipt's `at`
+(here `1735689600123`) as `since_ms`, including for a queued send. Otherwise the wait starts at
+the server's current time and can miss work that has already finished. Keep using the saved task
+even if the operator has selected another one.
+
+```json
+{
+  "target_type": "bot",
+  "target_id": "bot-1",
+  "task_id": "task-23",
+  "since_ms": 1735689600123
+}
+```
+
+After a timeout, continue waiting with the previous job's `since` and `version` as `since_ms` and
+`after_version`. Check `state` and match the reply to the original request before forwarding it.
+If the match is uncertain, hold the reply.
+
+Track outbound delivery separately. Persist a delivery ID before sending to the room and use it
+as the provider's idempotency key where supported. Record the provider's receipt on success.
+If the bridge restarts before saving the receipt, reconcile the delivery with the provider before
+retrying. Without idempotency or a way to check delivery, leave the outcome unknown and ask for
+manual confirmation.
 
 ## Safety and data scope
 

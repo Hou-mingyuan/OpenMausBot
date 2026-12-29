@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { soulFile, soulHash } from "./bot-folder.ts";
+import { ensureDefaultBot } from "./default-bot.ts";
 import { flushProfileHistory, readHistory, recordProfileChange } from "./profile-versions.ts";
 import { DATA_DIR } from "./config.ts";
 import {
@@ -26,6 +27,7 @@ import { SECTION_CONTEXTS_FILE, readSectionContext, writeSectionContext } from "
 import { TeamComputers } from "./team-computers.ts";
 import { allowsTool } from "../shared/tool-scope.ts";
 import { approvalModeFor } from "../shared/approval-mode.ts";
+import { addHeldSecretScrubber, HELD_SECRET_MASK } from "../shared/redact.ts";
 import { readRegistry, writeRegistry } from "./testing/registry.ts";
 
 const selection = (): ModelSelection => ({ instanceId: "claude", model: "claude-sonnet-5" });
@@ -45,6 +47,17 @@ describe("Store", () => {
     expect(new Store(selection).bot(bot.id)).not.toHaveProperty("toolScope");
   });
 
+  it("masks a stored bot-authored line for that bot only", () => {
+    const store = new Store(selection);
+    const owner = store.createBot({ name: "Owner" });
+    const other = store.createBot({ name: "Other" });
+    const remove = addHeldSecretScrubber((text, botId) => botId === owner.id ? text.replaceAll("apple", HELD_SECRET_MASK) : text);
+    try {
+      expect(store.appendMessage(owner.threadId, { role: "bot", kind: "text", text: "The word is apple." }).text).toBe(`The word is ${HELD_SECRET_MASK}.`);
+      expect(store.appendMessage(other.threadId, { role: "bot", kind: "text", text: "The word is apple." }).text).toBe("The word is apple.");
+    } finally { remove(); }
+  });
+
   it("gives an app the bot's Apps switch turned on its tools, on load and whenever the switch changes", () => {
     const store = new Store(selection);
     const bot = store.createBot({ name: "Mail reader" });
@@ -58,6 +71,31 @@ describe("Store", () => {
     loaded.patchBot(bot.id, { connectorTools: { gmail: { tools: ["GMAIL_FETCH_EMAILS"] } } });
     loaded.patchBot(bot.id, { connectorScopes: { apps: { gmail: "read", github: "write" } } });
     expect(loaded.bot(bot.id)?.connectorTools, "a list already chosen for an app stays").toEqual({ gmail: { tools: ["GMAIL_FETCH_EMAILS"] }, github: { tools: "*" } });
+  });
+
+  it("copies connector access to several bots in one save and can clear it again", () => {
+    const store = new Store(selection);
+    const first = store.createBot({ name: "First" });
+    const second = store.createBot({ name: "Second" });
+    const third = store.createBot({ name: "Untouched" });
+    const save = vi.spyOn(store as unknown as { saveBots(): void }, "saveBots");
+    const changed = store.patchBotsConnectorAccess([
+      { id: first.id, patch: { composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: {} } },
+      { id: second.id, patch: { composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: {} } },
+    ]);
+    expect(new Set(changed.map((bot) => bot.id))).toEqual(new Set([first.id, second.id]));
+    expect(save).toHaveBeenCalledOnce();
+    expect(new Store(selection).bot(first.id)).toMatchObject({
+      composio: true, connectorScopes: { apps: { gmail: "read" } }, connectorTools: { gmail: { tools: "*" } },
+    });
+    expect(new Store(selection).bot(third.id)).not.toHaveProperty("connectorScopes");
+
+    store.patchBotsConnectorAccess([
+      { id: first.id, patch: { composio: null, connectorScopes: null, connectorTools: null } },
+      { id: second.id, patch: { composio: null, connectorScopes: null, connectorTools: null } },
+    ]);
+    expect(new Store(selection).bot(first.id)).not.toHaveProperty("connectorScopes");
+    expect(new Store(selection).bot(first.id)).not.toHaveProperty("composio");
   });
 
   it("loads a bot saved with the retired HighLevel app, dropping it from its scopes and tool grants", () => {
@@ -96,6 +134,24 @@ describe("Store", () => {
     store.patchBot(bot.id, { toolScope });
     expect(allowsTool(bot.toolScope, { kind: "native", name: "read" })).toBe(true);
     expect(new Store(selection).bot(bot.id)?.toolScope).toEqual(toolScope);
+  });
+
+  it.each([
+    ["narrows a fixed list", { mcpServers: ["a", "b"] }, { mcpServers: ["a"] }],
+    ["widens a fixed list", { mcpServers: ["a"] }, { mcpServers: ["a", "b"] }],
+    ["drops its grants", { mcpOptIns: ["a"] }, { mcpOptIns: undefined }],
+  ] as Array<[string, Partial<BotRecord>, Partial<BotRecord>]>)("keeps a bot's MCP selection as saved until the save succeeds: %s", (_label, before, patch) => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    store.patchBot(bot.id, { ...before, browser: true });
+    const save = vi.spyOn(store as unknown as { saveBots(): void }, "saveBots").mockImplementationOnce(() => { throw new Error("disk full"); });
+    expect(() => store.patchBot(bot.id, patch)).toThrow("disk full");
+    expect({ mcpServers: bot.mcpServers, mcpOptIns: bot.mcpOptIns }, "memory still matches disk").toEqual({ mcpServers: undefined, mcpOptIns: undefined, ...before });
+    expect(new Store(selection).bot(bot.id)).toMatchObject(before);
+    save.mockRestore();
+    store.patchBot(bot.id, patch);
+    if (Object.hasOwn(patch, "mcpOptIns")) expect(store.bot(bot.id)).not.toHaveProperty("mcpOptIns");
+    expect(new Store(selection).bot(bot.id)).toMatchObject(Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== undefined)));
   });
 
   it("keeps tool revocations effective in memory when persistence fails", () => {
@@ -288,6 +344,22 @@ describe("Store", () => {
     expect(room.section).toBe("Delivery");
   });
 
+  it("moves, archives or brings back a bot for its department only once that is saved", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({ section: "Delivery" });
+    const told = vi.fn();
+    store.onChange(told);
+    const save = vi.spyOn(store as unknown as { saveBots(bots: BotRecord[]): void }, "saveBots");
+    for (const patch of [{ section: "Launch" }, { section: undefined }, { hidden: true }]) {
+      save.mockImplementationOnce(() => { throw new Error("disk unavailable"); });
+      expect(() => store.patchBot(bot.id, patch)).toThrow("disk unavailable");
+      expect({ section: bot.section, hidden: bot.hidden === true }).toEqual({ section: "Delivery", hidden: false });
+    }
+    expect(told).not.toHaveBeenCalled();
+    store.patchBot(bot.id, { section: "Launch", hidden: true });
+    expect(new Store(selection).bot(bot.id)).toMatchObject({ section: "Launch", hidden: true });
+  });
+
   it("deletes a populated team while preserving bots, archived members and room history across restart", () => {
     const store = new Store(selection);
     const bot = store.createBot({ section: "Studio" });
@@ -346,6 +418,16 @@ describe("Store", () => {
     expect(restored.group(room.id)?.section).toBe("Studio");
     expect(store.bot(bot.id)?.section).toBe("Studio");
     expect(restored.sections).toContain("Studio");
+  });
+
+  it("keeps the owner API request and root together across restart and off the wire", () => {
+    const store = new Store(selection);
+    const bot = store.createBot({}, { seedMessages: false });
+    const botApiRoot = { messageId: "request", id: "root", verifiedReply: "saved", previous: [{ messageId: "before", id: "older" }] };
+    store.patchTask(bot.id, bot.threadId, { botApi: true, botApiAsOwner: true, botApiRoot });
+    const task = new Store(selection).taskByThread(bot.id, bot.threadId)!;
+    expect(task.botApiRoot).toEqual(botApiRoot);
+    expect(toWireTask(task, selection())).not.toHaveProperty("botApiRoot");
   });
 
   it("persists compaction records but keeps session bookkeeping off the wire", () => {
@@ -612,6 +694,14 @@ describe("Store", () => {
     expect(store.bot(bot.id)?.newThreadModel).toEqual({ instanceId: "spare-2", model: "claude-opus-5" });
     store.retireInstances(new Set(["spare-2"]), opus, { canWorkOnCloud: false, keepCloud: () => false });
     expect(store.bot(bot.id)?.newThreadModel).toBeUndefined();
+  });
+
+  it("drops an image route whose engine is retired", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    store.patchBot(bot.id, { imageModelSelection: { instanceId: "spare", model: "claude-opus-5" } });
+    store.retireInstances(new Set(["spare"]), selection(), { canWorkOnCloud: false, keepCloud: () => false });
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
   });
 
   it("createBot seeds a greeting without promising engine-specific tools", () => {
@@ -1377,6 +1467,56 @@ describe("Store", () => {
     expect(reloaded.bot(bot.id)?.modelSelection.effort).toBe("high");
   });
 
+  it("stores an ordered backup list from team setup and drops it when the list is cleared, leaving the model alone", () => {
+    const store = new Store(selection);
+    const chief = store.createBot({ name: "Chief" });
+    store.patchBot(chief.id, { chiefOfStaff: true });
+    const member = store.createBot({ name: "Ada", modelSelection: { instanceId: "claude", model: "sonnet", effort: "high" } });
+    const setup = (requestId: string, fallback: Array<{ instanceId: string; model: string }>) => store.applyTeamSetup({
+      version: 1, requestId, botId: chief.id, threadId: chief.threadId, reason: "Requested", createdAt: 1, requesterRevision: "fixture", newTeams: [],
+      operations: [{ action: "update", botId: member.id, fields: { fallback } }],
+    });
+    setup("setup-backups", [{ instanceId: "codex", model: "gpt" }, { instanceId: "claude", model: "opus" }]);
+    expect(new Store(selection).bot(member.id)).toMatchObject({
+      fallback: [{ instanceId: "codex", model: "gpt" }, { instanceId: "claude", model: "opus" }],
+      modelSelection: { instanceId: "claude", model: "sonnet", effort: "high" },
+    });
+    setup("setup-backups-cleared", []);
+    expect(new Store(selection).bot(member.id)?.fallback).toBeUndefined();
+    expect(new Store(selection).bot(member.id)?.modelSelection.effort).toBe("high");
+  });
+
+  it("saves a setup's server list and the picks beside it at once, and drops the picks of a bot it keeps none for", () => {
+    const store = new Store(selection);
+    const chief = store.createBot({ name: "Chief" });
+    store.patchBot(chief.id, { chiefOfStaff: true });
+    const kept = store.createBot({ name: "Ada" }), dropped = store.createBot({ name: "Bea" });
+    for (const bot of [kept, dropped]) store.patchBot(bot.id, { mcpOptIns: ["vinted"] });
+    const save = vi.spyOn(store as unknown as { saveBots(): void }, "saveBots");
+    store.applyTeamSetup({ version: 1, requestId: "setup-servers", botId: chief.id, threadId: chief.threadId, reason: "Requested", createdAt: 1,
+      requesterRevision: "fixture", newTeams: [], operations: [kept, dropped].map((bot) => ({ action: "update", botId: bot.id, fields: { mcpServers: ["linear"] } })) },
+    undefined, new Map([[kept.id, ["vinted"]]]));
+    expect(save).toHaveBeenCalledTimes(1);
+    const saved = new Store(selection);
+    expect(saved.bot(kept.id)).toMatchObject({ mcpServers: ["linear"], mcpOptIns: ["vinted"] });
+    expect(saved.bot(dropped.id)).toMatchObject({ mcpServers: ["linear"] });
+    expect(saved.bot(dropped.id)).not.toHaveProperty("mcpOptIns");
+  });
+
+  it("does not let the picks beside a list count once the list goes, unless the change names them", () => {
+    const store = new Store(selection);
+    const bot = store.createBot();
+    store.patchBot(bot.id, { mcpServers: ["linear"], mcpOptIns: ["vinted"] });
+    store.patchBot(bot.id, { mcpServers: undefined });
+    for (const saved of [store.bot(bot.id), new Store(selection).bot(bot.id)]) {
+      expect(saved?.mcpServers).toBeUndefined();
+      expect(saved?.mcpOptIns).toBeUndefined();
+    }
+    store.patchBot(bot.id, { mcpServers: ["linear"], mcpOptIns: ["vinted"] });
+    store.patchBot(bot.id, { mcpServers: undefined, mcpOptIns: ["vinted"] });
+    expect(new Store(selection).bot(bot.id)?.mcpOptIns).toEqual(["vinted"]);
+  });
+
   it("completes every new bot's selection with the workspace defaults, whichever path creates it", () => {
     const store = new Store(selection, (chosen) => ({ ...chosen, effort: "medium" }));
     const defaulted = store.createBot();
@@ -1898,13 +2038,53 @@ describe("Store", () => {
     expect(reloaded.activePath(bot.threadId).map((m) => m.text)).not.toContain("v1");
   });
 
-  it("tolerates a corrupt bots.json by starting empty", () => {
-    const store = new Store(selection);
-    store.createBot();
-    writeFileSync(join(DATA_DIR, "bots.json"), "{not json");
+  it("tolerates bots.json or groups.json holding valid JSON that is not a list by starting empty", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new Store(selection);
+      store.createBot();
+      for (const text of ["{}", "null", "[null]"]) {
+        writeFileSync(join(DATA_DIR, "bots.json"), text);
+        expect(new Store(selection).bots, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "bots.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+      }
+      writeFileSync(join(DATA_DIR, "bots.json"), "[]");
+      writeFileSync(join(DATA_DIR, "groups.json"), "{}");
+      expect(new Store(selection).groups).toEqual([]);
+      expect(readFileSync(join(DATA_DIR, "groups.json"), "utf8")).toBe("{}");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 
-    const reloaded = new Store(selection);
-    expect(reloaded.bots).toEqual([]);
+  it("does not seed over an unreadable bots.json, nor mark the grant recovery done against it", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const store = new Store(selection);
+      store.createBot();
+      for (const text of ["[{}]", "{not json", "{}"]) {
+        writeFileSync(join(DATA_DIR, "bots.json"), text);
+        rmSync(join(DATA_DIR, "always-allow-recovered"), { force: true });
+        const reloaded = new Store(selection);
+        expect(reloaded.bots, text).toEqual([]);
+        expect(reloaded.botsUnreadable, text).toBe(true);
+        expect(reloaded.needsSeed(), text).toBe(false);
+        reloaded.seedIfEmpty();
+        expect(ensureDefaultBot(reloaded, { dataDir: DATA_DIR }), text).toBeNull();
+        expect(reloaded.bots, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "bots.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+        expect(existsSync(join(DATA_DIR, "always-allow-recovered")), "the recovery is not marked done").toBe(false);
+      }
+      writeFileSync(join(DATA_DIR, "bots.json"), "[]");
+      for (const text of ["[{}]", '[{"id":"g"}]', '[{"id":"g","memberIds":"a"}]']) {
+        writeFileSync(join(DATA_DIR, "groups.json"), text);
+        const groupsUnreadable = new Store(selection);
+        expect(groupsUnreadable.groups, text).toEqual([]);
+        expect(readFileSync(join(DATA_DIR, "groups.json"), "utf8"), "the unreadable file is left as it is").toBe(text);
+      }
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("busy is wiped even when bots.json says otherwise", () => {
@@ -2221,6 +2401,7 @@ describe("Store change stream", () => {
     expect(events).toHaveLength(7);
     store.deleteBot(bot.id);
     expect(events).toContainEqual({ type: "thread.deleted", threadId: bot.threadId });
+    expect(events.filter((e) => e.type === "threads.deleted")).toHaveLength(1);
     expect(events.at(-1)).toEqual({ type: "bot.deleted", botId: bot.id });
   });
 
@@ -2238,6 +2419,7 @@ describe("Store change stream", () => {
     expect(store.group(g.id)?.unread).toBe(true);
     store.deleteGroup(g.id);
     expect(events).toContainEqual({ type: "thread.deleted", threadId: g.threadId });
+    expect(events).toContainEqual({ type: "threads.deleted", threadIds: [g.threadId] });
     expect(events.at(-1)).toEqual({ type: "group.deleted", groupId: g.id });
   });
 
@@ -2540,10 +2722,13 @@ describe("Store task usage", () => {
     expect(store.addTaskUsage(bot.id, bot.threadId, { costUsd: null })).toMatchObject({ input: 0, output: 0, costUsd: null, turns: 1 });
   });
 
-  it("ignores an unknown task", () => {
+  it("tracks cost-bearing turn billing and marks mixed when priced turns differ", () => {
     const store = new Store(selection);
     const bot = store.createBot();
-    expect(store.addTaskUsage(bot.id, "nope", { input: 1, output: 1, costUsd: null })).toBeNull();
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: null, billing: "local" })?.billing).toBeUndefined();
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: 0.05, billing: "metered" })?.billing).toBe("metered");
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: null, billing: "local" })?.billing).toBe("metered");
+    expect(store.addTaskUsage(bot.id, bot.threadId, { input: 10, output: 1, costUsd: 0.02, billing: "local" })?.billing).toBe("mixed");
   });
 });
 

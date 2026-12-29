@@ -13,7 +13,10 @@ import { GOAL_MESSAGE_INDEXES_SQL } from "./message-db-goals.ts";
 import { ensureMemoryIndex } from "./message-db-memory-index.ts"; import { createAttachmentNameIndex, STORED_UPLOAD_NAME } from "./message-db-attachment-names.ts";
 import { cjkSearchText, cjkTokenParts, ensureSearchIndex, ftsPhrase, hasCjk, withoutSearchMarks } from "./cjk-search.ts";
 import { attentionSelect } from "./message-db-attention.ts";
-import { MessageSearchWorker } from "./message-search-worker.ts"; import { messageWritten } from "./message-writes.ts";
+import { PEER_NOTE_HEAD_CHARS, recallRows, SNIPPET_TOKENS } from "./message-db-recall.ts";
+import { ensureNotificationLog } from "./message-db-notification-schema.ts";
+import { ensureThreadPurges } from "./thread-purges.ts";
+import { MessageSearchWorker } from "./message-search-worker.ts"; import { messageRow, messageWritten, UPDATE_MESSAGE, UPSERT_MESSAGE } from "./message-writes.ts";
 import { searchMessagesInDatabase, type SearchHit } from "./message-search-query.ts";
 import type { Notification, NotificationLogEntry } from "../shared/notification.ts";
 export type { SearchHit } from "./message-search-query.ts";
@@ -22,8 +25,11 @@ export { workingGoalRunMessages } from "./message-db-goals.ts";
 const DB_FILE = () => join(DATA_DIR, "messages.db");
 /** The rows the Today page reads, and among them the failed tool calls. JSON.stringify escapes every quote inside a
  * string value, so a stored row holds the bare text "ok":false only as a real key. */
-const WORK_KINDS = "kind IN ('activity', 'digest', 'options')";
-const CARD_KINDS = "kind IN ('secret', 'signin', 'connector')";
+export const WORK_KINDS = "kind IN ('activity', 'digest', 'options')";
+const OPEN_SUBAGENT = "kind = 'subagent' AND json_extract(json, '$.subagent.status') = 'running'";
+export const CARD_KINDS = "kind IN ('secret', 'signin', 'connector')";
+/** A routine's report that ended on a NEEDS INPUT question (automation-reports.ts): no card, yet it waits on the person. */
+const ROUTINE_ASK = "kind = 'text' AND json_extract(json, '$.automation.needsYou') IS NOT NULL AND json_extract(json, '$.automation.copyOf') IS NULL";
 const FAILED_CALL = "kind = 'activity' AND instr(json, '\"ok\":false') > 0";
 /** The rows that order the thread list and the time each one counts at. SQLite uses messages_thread_order only for a
  * statement whose WHERE and MAX repeat these texts exactly. */
@@ -72,7 +78,9 @@ function open(): DatabaseSync {
     ${GOAL_MESSAGE_INDEXES_SQL}
     -- For the periodic scans, whose WHERE clauses no index above repeats.
     CREATE INDEX IF NOT EXISTS messages_app ON messages(at) WHERE kind = 'app';
+    CREATE INDEX IF NOT EXISTS messages_routine_asks ON messages(at) WHERE ${ROUTINE_ASK};
     CREATE INDEX IF NOT EXISTS messages_open_rescue ON messages(at) WHERE kind = 'activity' AND json_extract(json, '$.tool.rescue') IS NOT NULL AND json_extract(json, '$.tool.rescue.settled') IS NULL AND json_extract(json, '$.tool.rescue.over') IS NULL;
+    CREATE INDEX IF NOT EXISTS messages_open_subagent ON messages(at) WHERE ${OPEN_SUBAGENT};
     CREATE TABLE IF NOT EXISTS thread_state (
       thread_id TEXT PRIMARY KEY,
       active_leaf_id TEXT
@@ -94,23 +102,9 @@ function open(): DatabaseSync {
       result TEXT NOT NULL,
       PRIMARY KEY (kind, key)
     );
-    CREATE TABLE IF NOT EXISTS notification_log (
-      id TEXT PRIMARY KEY,
-      at INTEGER NOT NULL,
-      kind TEXT NOT NULL,
-      bot_id TEXT NOT NULL,
-      bot_name TEXT NOT NULL,
-      thread_id TEXT NOT NULL,
-      group_id TEXT,
-      title TEXT NOT NULL,
-      body TEXT NOT NULL,
-      avatar_url TEXT,
-      read INTEGER NOT NULL DEFAULT 0
-    );
-    CREATE INDEX IF NOT EXISTS notification_log_at ON notification_log(at);
   `);
-  const notificationColumns = db.prepare("PRAGMA table_info(notification_log)").all() as Array<{ name: string }>;
-  for (const added of ["for_person", "read_by", "cleared_by"]) if (!notificationColumns.some((column) => column.name === added)) db.exec(`ALTER TABLE notification_log ADD COLUMN ${added} TEXT`);
+  ensureNotificationLog(db);
+  ensureThreadPurges(db);
   ensureRecallIndex(db);
   ensureMemoryIndex(db);
   return db;
@@ -133,14 +127,6 @@ function ensureRecallIndex(db: DatabaseSync): void {
   }
 }
 
-// INSERT OR REPLACE skips the delete trigger (SQLite fires it only with recursive triggers on), so upsert to keep FTS in step.
-const UPSERT_MESSAGE =
-  "INSERT INTO messages (thread_id, id, at, role, kind, text, json, search_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
-  "ON CONFLICT(thread_id, id) DO UPDATE SET at = excluded.at, role = excluded.role, kind = excluded.kind, " +
-  "text = excluded.text, json = excluded.json, search_text = excluded.search_text";
-const messageRow = (threadId: string, message: Message) =>
-  [threadId, message.id, message.at, message.role, message.kind, message.text ?? null, JSON.stringify(message), cjkSearchText(message.text)] as const;
-
 const ACTIVE_LEAF = "SELECT active_leaf_id FROM thread_state WHERE thread_id = ?";
 function db(): DatabaseSync {
   const file = DB_FILE();
@@ -161,7 +147,7 @@ function db(): DatabaseSync {
 
 /** One prepared statement per SQL text for the life of the open database. A connection db() has since replaced (its file
  * went, or the data folder moved) prepares its own, uncached: a cached one would run on the other database. */
-function preparedOn(database: DatabaseSync, sql: string): StatementSync {
+export function preparedOn(database: DatabaseSync, sql: string): StatementSync {
   if (database !== handle) return database.prepare(sql);
   let statement = statements.get(sql);
   if (!statement) statements.set(sql, statement = database.prepare(sql));
@@ -181,6 +167,7 @@ function transaction<T>(fn: (database: DatabaseSync) => T): T {
       database.exec(`RELEASE ${savepoint}`);
       return result;
     } catch (error) {
+      attachmentNameIndex.reset();
       database.exec(`ROLLBACK TO ${savepoint}`);
       database.exec(`RELEASE ${savepoint}`);
       throw error;
@@ -193,6 +180,7 @@ function transaction<T>(fn: (database: DatabaseSync) => T): T {
     database.exec("COMMIT");
     return result;
   } catch (error) {
+    attachmentNameIndex.reset();
     database.exec("ROLLBACK");
     throw error;
   } finally {
@@ -202,22 +190,25 @@ function transaction<T>(fn: (database: DatabaseSync) => T): T {
 
 export interface FollowupPayload {
   text: string;
+  directSteer?: true;
   prompt?: string;
   replyToId?: string;
   sendId?: string;
   dataContext?: Message["dataContext"];
   reason?: SteerQueueReason;
+  blockedBy?: "images";
   unattended?: boolean;
   peerAsk?: Message["peerAsk"];
   mode?: "chat" | "goal";
   via?: "api" | "call";
   callId?: string;
   fromApp?: Message["fromApp"];
+  pointedRefs?: Message["pointed"];
   sender?: ResolvedSender;
   trigger?: UsageTrigger;
   origin?: WorkOrigin;
   queuedAt?: number;
-  rowId?: string; mentions?: string[];
+  rowId?: string; mentions?: string[]; widgetPress?: Message["widgetPress"]; tagAnswers?: true; meetingId?: string;
 }
 export type FollowupStatus = "pending" | "dispatching" | "interrupted" | "cancelled";
 export interface ChatFollowup {
@@ -230,13 +221,13 @@ export interface ChatFollowup {
 }
 
 /** A 202/cancel/dispatch claim must reach disk (FULL sync) before its result is published. */
-function writeFollowups(write: (connection: DatabaseSync) => void): void {
+export function writeFollowups(write: (connection: DatabaseSync) => void): void {
   const connection = db();
   connection.exec("PRAGMA synchronous = FULL");
   try {
     connection.exec("BEGIN IMMEDIATE");
     try { write(connection); connection.exec("COMMIT"); }
-    catch (error) { connection.exec("ROLLBACK"); throw error; }
+    catch (error) { attachmentNameIndex.reset(); connection.exec("ROLLBACK"); throw error; }
   } finally { connection.exec("PRAGMA synchronous = NORMAL"); }
 }
 
@@ -325,10 +316,16 @@ export function markNotificationLogRead(ids: readonly string[], reader?: string)
 export function clearNotificationLog(ids: readonly string[], reader?: string): void { if (reader === undefined) prepared("DELETE FROM notification_log WHERE id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids)); else prepared("UPDATE notification_log SET cleared_by = json_insert(coalesce(cleared_by, '[]'), '$[#]', ?1) WHERE id IN (SELECT value FROM json_each(?2)) AND NOT EXISTS (SELECT 1 FROM json_each(coalesce(cleared_by, '[]')) WHERE value = ?1)").run(reader, JSON.stringify(ids)); }
 export function forgetNotificationReader(person: string): void { for (const column of ["read_by", "cleared_by"]) prepared(`UPDATE notification_log SET ${column} = (SELECT json_group_array(value) FROM json_each(${column}) WHERE value <> ?1) WHERE EXISTS (SELECT 1 FROM json_each(coalesce(${column}, '[]')) WHERE value = ?1)`).run(person); }
 
-export function saveChatFollowup(followup: Omit<ChatFollowup, "status">): void {
+export function saveChatFollowup(followup: Omit<ChatFollowup, "status">, status: "pending" | "dispatching" = "pending"): void {
   writeFollowups((connection) => preparedOn(connection,
-    "INSERT INTO chat_followups(id, kind, owner_id, thread_id, send_id, status, payload) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-  ).run(followup.id, followup.kind, followup.ownerId, followup.threadId, followup.payload.sendId ?? null, JSON.stringify(followup.payload)));
+    "INSERT INTO chat_followups(id, kind, owner_id, thread_id, send_id, status, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  ).run(followup.id, followup.kind, followup.ownerId, followup.threadId, followup.payload.sendId ?? null, status, JSON.stringify(followup.payload)));
+}
+
+export function dispatchingBotFollowup(botId: string, threadId: string, sendId: string) {
+  const row = prepared("SELECT id, payload FROM chat_followups WHERE kind = 'bot' AND owner_id = ? AND thread_id = ? AND send_id = ? AND status = 'dispatching'")
+    .get(botId, threadId, sendId) as { id: string; payload: string } | undefined;
+  return row && { id: row.id, payload: JSON.parse(row.payload) as FollowupPayload };
 }
 
 /** Cancellation tombstones remain so a retried sendId cannot resurrect a dispatch. */
@@ -424,6 +421,7 @@ function importLegacy(threadId: string, legacyFile: string): ThreadRows {
     setActiveLeaf(threadId, activeLeafId);
     db().exec("COMMIT");
   } catch (error) {
+    attachmentNameIndex.reset();
     db().exec("ROLLBACK");
     throw error;
   }
@@ -466,17 +464,23 @@ export function appendMessage(threadId: string, message: Message): void {
 }
 
 export function updateMessage(threadId: string, message: Message): void {
-  const json = JSON.stringify(message); prepared("UPDATE messages SET at = ?, role = ?, kind = ?, text = ?, json = ?, search_text = ? WHERE thread_id = ? AND id = ?").run(message.at, message.role, message.kind, message.text ?? null, json, cjkSearchText(message.text), threadId, message.id); messageWritten(json); attachmentNameIndex.written(threadId, message.id, json);
+  const row = messageRow(threadId, message);
+  const fields = row.slice(2);
+  if (!prepared(UPDATE_MESSAGE).run(...fields, threadId, message.id, ...fields).changes) return;
+  messageWritten(row[6]);
+  attachmentNameIndex.written(threadId, message.id, row[6]);
 }
 
 /** First-reply rescue rows that never settled or ended: at boot, every one of them belongs to a turn that is gone. */
-export function openRescueMessages(): Array<{ threadId: string; message: Message }> {
-  const rows = prepared(
-      "SELECT thread_id, json FROM messages WHERE kind = 'activity' AND json_extract(json, '$.tool.rescue') IS NOT NULL " +
-      "AND json_extract(json, '$.tool.rescue.settled') IS NULL AND json_extract(json, '$.tool.rescue.over') IS NULL",
-    )
-    .all() as Array<{ thread_id: string; json: string }>;
+export function openRescueMessages(): Array<{ threadId: string; message: Message }> { return openMessagesWhere("kind = 'activity' AND json_extract(json, '$.tool.rescue') IS NOT NULL AND json_extract(json, '$.tool.rescue.settled') IS NULL AND json_extract(json, '$.tool.rescue.over') IS NULL"); }
+export const OPEN_SUBAGENT_MESSAGES_SQL = `SELECT thread_id, json FROM messages WHERE ${OPEN_SUBAGENT}`;
+export function openSubagentMessages(): Array<{ threadId: string; message: Message }> {
+  const rows = prepared(OPEN_SUBAGENT_MESSAGES_SQL).all() as Array<{ thread_id: string; json: string }>;
   return rows.map((row) => ({ threadId: row.thread_id, message: JSON.parse(row.json) as Message }));
+}
+
+function openMessagesWhere(where: string): Array<{ threadId: string; message: Message }> {
+  return (prepared(`SELECT thread_id, json FROM messages WHERE ${where}`).all() as Array<{ thread_id: string; json: string }>).map((row) => ({ threadId: row.thread_id, message: JSON.parse(row.json) as Message }));
 }
 
 const MULTI_EXECUTE_INPUT = "CASE WHEN json_extract(json, '$.tool.name') LIKE '%MULTI\\_EXECUTE%' ESCAPE '\\' THEN json_extract(json, '$.tool.input') END AS input";
@@ -547,13 +551,16 @@ export function openCardRows(): Array<{ threadId: string; id: string; at: number
   ).all() as Array<{ threadId: string; id: string; at: number; card: string | null; fromBotId: string | null; copyOf: string | null }>;
 }
 
-/** The conversations with a card asked since `since` that has not been answered, oldest first; the caller reads each card. */
+export const cardsSinceSql = (columns: string): string =>
+  `SELECT ${columns} FROM messages INDEXED BY messages_cards_at WHERE ${CARD_KINDS} AND at >= ? ` +
+  `UNION SELECT ${columns} FROM messages INDEXED BY messages_routine_asks WHERE ${ROUTINE_ASK} AND at >= ? ` +
+  `UNION SELECT ${columns} FROM messages INDEXED BY messages_work_at WHERE ${WORK_KINDS} AND kind = 'options' AND at >= ? ` +
+  "AND json_extract(json, '$.card.requestId') IS NOT NULL AND json_extract(json, '$.card.answered') IS NULL AND coalesce(json_extract(json, '$.card.dismissed'), 0) = 0";
+
+/** The conversations with a card or a routine's question asked since `since` that has not been answered, oldest first;
+ * the caller reads each one. */
 export function threadsWithCardsSince(since: number): string[] {
-  const rows = prepared(
-    `SELECT DISTINCT thread_id AS threadId FROM messages INDEXED BY messages_cards_at WHERE ${CARD_KINDS} AND at >= ? ` +
-    `UNION SELECT DISTINCT thread_id AS threadId FROM messages INDEXED BY messages_work_at WHERE ${WORK_KINDS} AND kind = 'options' AND at >= ? ` +
-    "AND json_extract(json, '$.card.requestId') IS NOT NULL AND json_extract(json, '$.card.answered') IS NULL AND coalesce(json_extract(json, '$.card.dismissed'), 0) = 0",
-  ).all(since, since) as Array<{ threadId: string }>;
+  const rows = prepared(cardsSinceSql("DISTINCT thread_id AS threadId")).all(since, since, since) as Array<{ threadId: string }>;
   return rows.map((row) => row.threadId);
 }
 
@@ -668,12 +675,15 @@ export function appDocRefs(): string[] {
   return rows.flatMap((row) => (typeof row.doc === "string" && row.doc ? [row.doc] : []));
 }
 
-/** Pages shown with show_html `live`, newest first: the rows a server picks up again after a restart. */
+/** Pages shown with show_html `live`, newest first: the rows a server picks up again after a restart. Without INDEXED BY,
+ * ORDER BY rowid makes SQLite (3.53, 3.54) read the whole table backwards instead of the app rows' index. */
+export const LIVE_APP_ROWS_SQL = "SELECT thread_id AS threadId, id AS messageId FROM messages INDEXED BY messages_app WHERE kind = 'app' AND json_extract(json, '$.app.live') = 1 ORDER BY rowid DESC LIMIT ?";
 export function liveAppRows(limit = 100): Array<{ threadId: string; messageId: string }> {
-  return prepared("SELECT thread_id AS threadId, id AS messageId FROM messages WHERE kind = 'app' AND json_extract(json, '$.app.live') = 1 ORDER BY rowid DESC LIMIT ?").all(limit) as Array<{ threadId: string; messageId: string }>;
+  return prepared(LIVE_APP_ROWS_SQL).all(limit) as Array<{ threadId: string; messageId: string }>;
 }
 
 export const attachmentNameIndex = createAttachmentNameIndex({ prepare: (sql) => prepared(sql) }); // threadsReferencing's stored upload names; exported so tests can count builds
+/** Builds threadsReferencing's index of stored upload names, letting the server answer meanwhile; null once it is built. */ export const attachmentNamesReady = (): Promise<void> | null => attachmentNameIndex.ready();
 export function threadsReferencing(fragment: string): string[] {
   if (!fragment) return []; if (STORED_UPLOAD_NAME.test(fragment)) return attachmentNameIndex.threadsFor(fragment);
   return (prepared("SELECT DISTINCT thread_id FROM messages WHERE instr(json, ?) > 0").all(fragment) as Array<{ thread_id: string }>).map((row) => row.thread_id);
@@ -705,8 +715,6 @@ function peerAuthor(peerName: string | null, text: string): string | null {
   return peerName ?? peerProvenanceAuthor(text);
 }
 
-const PEER_NOTE_HEAD_CHARS = 160;
-
 const STOP_WORDS = new Set(
   "a an and are as at be by did do for from had has have how i in is it its of on or that the this to was we were what when where which who why with you your".split(" "),
 );
@@ -726,11 +734,12 @@ function ftsQuery(query: string, mode: SearchMode = "all"): string | null {
   return (content.length ? content : tokens).map(ftsPhrase).join(" ");
 }
 
-/** FTS5's unicode61 tokenizer cannot tell "-10" from "10" or "c++" from "c", even quoted, so punctuation terms are skipped. */
+/** FTS5's unicode61 tokenizer cannot tell "-10" from "10" or "c++" from "c", even quoted, so punctuation terms are skipped.
+ * It drops most vowel signs too, so a single letter with its signs ("है") would match that letter anywhere. */
 export function recallMatchTerm(term: string): string | null {
-  if (!/^[\p{L}\p{N}]+$/u.test(term)) return null;
+  if (!/^(?!.\p{M}+$)[\p{L}\p{N}][\p{L}\p{M}\p{N}]*$/u.test(term)) return null;
   if (hasCjk(term)) return ftsPhrase(term);
-  if (!/^\p{L}{4,}$/u.test(term)) return `"${term}"`;
+  if (!/^(?:\p{L}[\u0300-\u036f]*){4,}$/u.test(term)) return `"${term}"`;
   const stem = term.length > 4 && term.endsWith("s") && !term.endsWith("ss") ? term.slice(0, -1) : term;
   return `"${stem}"*`;
 }
@@ -743,24 +752,25 @@ const RECALL_FILLER = new Set(
 
 const trimToken = (raw: string) => raw.replace(/"/g, "").replace(/^[\s.,;:!?()[\]{}'`“”‘’]+|[\s.,;:!?()[\]{}'`“”‘’]+$/g, "").toLowerCase();
 
-/** Words first, then the CJK bigrams, each list capped on its own so a long Chinese message cannot crowd out the words. */
-export function recallTerms(query: string): string[] {
-  const out: string[] = [];
-  const bigrams: string[] = [];
-  for (const raw of query.split(/[\s、。！？；：，（）【】《》〈〉「」『』]+|(?<=\p{L})[/,;:.—–-]+(?=\p{L})/u)) {
+/** A text's content words and CJK bigrams, in order and uncapped: what a message is searched by and a note is indexed by. */
+export function recallWords(text: string): { words: string[]; bigrams: string[] } {
+  const words = new Set<string>();
+  const bigrams = new Set<string>();
+  for (const raw of text.split(/[\s、。！？；：，（）【】《》〈〉「」『』]+|(?<=\p{L})[/,;:.—–-]+(?=\p{L})/u)) {
     const parts = hasCjk(raw) ? cjkTokenParts(raw.toLowerCase()) : { other: [raw], bigrams: [] };
-    for (const pair of parts.bigrams) if (!bigrams.includes(pair)) bigrams.push(pair);
+    for (const pair of parts.bigrams) bigrams.add(pair);
     for (const token of parts.other.map(trimToken)) {
       if (token.length < 2 && !/\d/.test(token)) continue;
       if (!/[\p{L}\p{N}]/u.test(token)) continue;
       if (STOP_WORDS.has(token) || RECALL_FILLER.has(token)) continue;
-      if (!out.includes(token)) out.push(token);
+      words.add(token);
     }
   }
-  return [...out.slice(0, 16), ...bigrams.slice(0, 24)];
+  return { words: [...words], bigrams: [...bigrams] };
 }
 
-const SNIPPET_TOKENS = 48;
+/** Words first, then the CJK bigrams, each list capped on its own so a long Chinese message cannot crowd out the words. */
+export const recallTerms = (query: string): string[] => ((parts) => [...parts.words.slice(0, 16), ...parts.bigrams.slice(0, 24)])(recallWords(query));
 
 export function readMessageText(
   threadId: string,
@@ -809,29 +819,7 @@ function rangeClause(range: RecallRange | undefined, column: string): { sql: str
 export function recallMessages(query: string, threadIds: readonly string[], limit = 12, range?: RecallRange, mode: SearchMode = "all"): RecallHit[] {
   const match = ftsQuery(query, mode);
   if (!match || !threadIds.length) return [];
-  const placeholders = threadIds.map(() => "?").join(", ");
-  const window = rangeClause(range, "m.at");
-  const rows = db()
-    .prepare(
-      "SELECT m.thread_id, m.id, m.at, m.role, m.kind, json_extract(m.json, '$.from.name') AS from_name, " +
-        `json_extract(m.json, '$.peerAsk.name') AS peer_name, substr(m.text, 1, ${PEER_NOTE_HEAD_CHARS}) AS head, ` +
-        `snippet(messages_fts, 0, '[', ']', '…', ${SNIPPET_TOKENS}) AS snippet ` +
-        "FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid " +
-        `WHERE messages_fts MATCH ? AND m.kind IN ('text', 'digest') AND m.thread_id IN (${placeholders})${window.sql} ` +
-        "ORDER BY (m.kind = 'digest'), bm25(messages_fts), m.at DESC LIMIT ?",
-    )
-    .all(match, ...threadIds, ...window.params, limit) as Array<{
-    thread_id: string;
-    id: string;
-    at: number;
-    role: string;
-    kind: string;
-    from_name: string | null;
-    peer_name: string | null;
-    head: string;
-    snippet: string;
-  }>;
-  return rows.map((row) => {
+  return recallRows(match, threadIds, rangeClause(range, "at"), limit).map((row) => {
     const peer = peerAuthor(row.peer_name, row.head);
     return {
       threadId: row.thread_id,
@@ -896,10 +884,10 @@ export const LATEST_SAID_BY_BOT_SQL =
   "SELECT j.value, (SELECT m2.id FROM messages m2 " +
   "WHERE m2.thread_id = j.value AND m2.kind = 'text' AND m2.role = 'bot' AND m2.text IS NOT NULL AND m2.at >= ? " +
   "AND (json_extract(m2.json, '$.from.botId') IS NULL OR json_extract(m2.json, '$.from.botId') = ?) " +
-  "ORDER BY m2.at DESC LIMIT 1) FROM json_each(?) j) " +
+  "ORDER BY m2.at DESC, m2.rowid DESC LIMIT 1) FROM json_each(?) j) " +
   "SELECT m.thread_id, m.id, m.at, substr(m.text, 1, 400) AS head " +
   "FROM latest CROSS JOIN messages m ON m.thread_id = latest.thread_id AND m.id = latest.id " +
-  "WHERE latest.id IS NOT NULL ORDER BY m.at DESC LIMIT ?";
+  "WHERE latest.id IS NOT NULL ORDER BY m.at DESC, m.rowid DESC LIMIT ?";
 
 export function latestSaidByBot(threadIds: readonly string[], botId: string, since: number, limit = 20): ThreadLatest[] {
   if (!threadIds.length) return [];
@@ -982,3 +970,4 @@ export function closeMessageDb(): void {
   handlePath = null;
   statements = new Map();
 }
+if (process.env.VITEST !== undefined) (globalThis as { ombCloseMessageDb?: () => void }).ombCloseMessageDb = closeMessageDb;

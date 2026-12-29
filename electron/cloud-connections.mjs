@@ -38,26 +38,34 @@ export class ConnectionMoveError extends Error {
   }
 }
 
-/** A server's answer to GET /api/cloud-connections, kept to its known shape; null when it is not one. */
+/** A server's answer to GET /api/cloud-connections, kept to its known shape; null when it is not one. `heldKeys`: every
+ * provider it has a key for, also an empty list ("none"); absent when the server does not say. `unsaidKeys`: it listed a
+ * key this computer could not read, so its list does not rule any key out. */
 export function parseConnections(value) {
   if (!record(value) || !Array.isArray(value.connections) || !record(value.computer)) return null;
   const { environmentId, label } = value.computer;
   if (typeof environmentId !== "string" || !ENVIRONMENT.test(environmentId) || typeof label !== "string" || !label.trim()) return null;
   const strings = (list, pattern, max) => (Array.isArray(list) ? [...new Set(list.filter((entry) => typeof entry === "string" && pattern.test(entry)))].slice(0, max) : []);
-  const connections = value.connections.filter((item) => record(item) && typeof item.id === "string" && ID.test(item.id) && KINDS.has(item.kind)
-    && item.id.split(":")[0] === item.kind && typeof item.label === "string" && item.label.trim())
+  const readable = (item) => record(item) && typeof item.id === "string" && ID.test(item.id) && KINDS.has(item.kind)
+    && item.id.split(":")[0] === item.kind && typeof item.label === "string" && item.label.trim();
+  const unsaidKeys = value.connections.length > 200 || value.connections.some((item) => !readable(item) && (!record(item) || item.kind === "key" || String(item.id ?? "").startsWith("key:")));
+  const connections = value.connections.filter(readable)
     .slice(0, 200).map((item) => ({
       id: item.id, kind: item.kind, label: item.label.trim().slice(0, 120),
       ...(item.runsHere === true ? { runsHere: true } : {}),
       ...(typeof item.launcher === "string" && LAUNCHER.test(item.launcher) ? { launcher: item.launcher } : {}),
       ...(Array.isArray(item.for) ? { for: strings(item.for, ENGINE, 20) } : {}),
       ...(item.signIn === true ? { signIn: true } : {}),
+      ...(item.selectedOnly === true ? { selectedOnly: true } : {}),
       ...(item.mode === "managed" || item.mode === "own" ? { mode: item.mode } : {}),
       ...(typeof item.account === "string" && item.account.length <= 120 ? { account: item.account } : {}),
       ...(typeof item.installationId === "string" && INSTALLATION.test(item.installationId) ? { installationId: item.installationId } : {}),
     }));
   return { computer: { environmentId, label: label.trim().slice(0, 120) }, connections, engines: strings(value.engines, ENGINE, 200), commands: strings(value.commands, LAUNCHER, 40),
-    ...(value.managedApps === false ? { managedApps: false } : {}), ...(value.vaultKeys === true ? { vaultKeys: true } : {}) };
+    ...(value.managedApps === false ? { managedApps: false } : {}), ...(value.vaultKeys === true ? { vaultKeys: true } : {}),
+    ...(value.mcpAccess === true ? { mcpAccess: true } : {}), ...(value.mcpAccessReplace === true ? { mcpAccessReplace: true } : {}),
+    ...(Array.isArray(value.heldKeys) ? { heldKeys: strings(value.heldKeys, /^key:[\w-]{1,40}$/u, 50) } : {}),
+    ...(unsaidKeys || (Array.isArray(value.heldKeys) && value.heldKeys.some((id) => typeof id !== "string" || !/^key:[\w-]{1,40}$/u.test(id))) ? { unsaidKeys: true } : {}) };
 }
 
 /** This computer's connections, by name only, and the computer they are on. */
@@ -153,6 +161,7 @@ export async function adoptComposioId(target, { local, here, there, managedApps 
  * releaseConnections). One connection failing never stops the others.
  *
  * With `signIns: false`, a sign-in that refreshes itself stays here for a later pass (`later`), and the rest goes.
+ * With `keepTheirs`, a key or MCP server My Cloud already has is left as it is there, whatever this computer's says.
  *
  * Returns { moved, runsHere, kept, missing, failed, release, later, held }: what My Cloud has now; what went marked as
  * running here (`needs`: a program My Cloud lacks; `off`: it was switched off here too); what My Cloud kept of its own (its own sign-in, its own connected
@@ -160,13 +169,15 @@ export async function adoptComposioId(target, { local, here, there, managedApps 
  * it); the sign-ins My Cloud took that this computer still holds; the sign-ins left for a later pass; and the keys a
  * trial's Cloud keeps unused while its Claude credit lasts.
  */
-export async function sendConnections(collected, target, { local, release = true, signIns = true, waitMs = ENGINE_WAIT_MS, onProgress = () => {}, t = nativeText.englishText.t } = {}) {
+export async function sendConnections(collected, target, { local, release = true, signIns = true, keepTheirs = false, waitMs = ENGINE_WAIT_MS, onProgress = () => {}, t = nativeText.englishText.t } = {}) {
   const answer = await target.call("GET", "/api/cloud-connections").catch(() => null);
   if (answer?.status === 404) throw new ConnectionMoveError("outdated", "My Cloud needs an update before it can take this computer's apps and keys. It updates by itself.");
   let cloud = answer?.ok ? parseConnections(answer.body) : null;
   if (!cloud) throw new ConnectionMoveError("unreachable", "My Cloud did not answer. Try again in a moment.");
   const result = { moved: [], runsHere: [], kept: [], missing: [], failed: [], release: [], later: [], held: [] };
   const done = (item) => result.moved.push({ id: item.id, label: item.label });
+  // A key My Cloud holds and does not list (its model address stays there) is its own too (`heldKeys`).
+  const theirs = (item) => keepTheirs && (cloud.connections.some((held) => held.id === item.id) || cloud.heldKeys?.includes(item.id) === true);
 
   /** A sign-in to My Cloud; one that refreshes itself (`digest`) is then let go of here. My Cloud keeps one of its own. */
   async function moveSignIn(item, signIn, digest) {
@@ -180,6 +191,10 @@ export async function sendConnections(collected, target, { local, release = true
 
   const steps = {
     async key(item) {
+      if (theirs(item)) return true;
+      // A copy writes no key to a Cloud that cannot say which it holds: one it does not list may be its own.
+      if (keepTheirs && !cloud.heldKeys) throw new ConnectionMoveError("outdated", "My Cloud needs an update before it can take this computer's apps and keys. It updates by itself.");
+      if (keepTheirs && cloud.unsaidKeys) throw new ConnectionMoveError("unsaid", "My Cloud did not say whether it has this already.");
       const { connection } = await secrets(local, item);
       if (!record(connection.config)) throw new ConnectionMoveError("local", `${item.label} could not be read on this computer.`);
       const holding = await target.call("PUT", "/api/cloud-connections/held-keys", { for: item.for ?? [] }).catch(() => null);
@@ -190,20 +205,30 @@ export async function sendConnections(collected, target, { local, release = true
       return holding?.ok && holding.body?.held === true;
     },
     async mcp(item) {
+      if (theirs(item)) return void (item.signIn && result.later.push({ id: item.id, label: item.label }));
       const { connection, digest } = await secrets(local, item);
       const { name, server, signIn, keys } = record(connection.mcp) ? connection.mcp : {};
       if (typeof name !== "string" || !record(server)) throw new ConnectionMoveError("local", `${item.label} could not be read on this computer.`);
       // A Cloud too old to read a `vault:<id>` key would save the pointer as the key itself: it goes once the Cloud has updated.
       if (Array.isArray(keys) && keys.length && !cloud.vaultKeys) throw new ConnectionMoveError("outdated", "My Cloud needs an update before it can take this computer's apps and keys. It updates by itself.");
       const { enabled, runsOn: marked, ...definition } = pick(server, MCP_FIELDS);
+      const there = cloud.connections.find((theirs) => theirs.id === item.id);
+      // A server chosen for specific bots stays that way or does not move: checked before anything is sent for it, because an
+      // older My Cloud would save it open to every bot, and one that has it open already would keep it so.
+      const restricted = server.optIn === true && !server.bot;
+      if (restricted && !cloud.mcpAccess) throw new ConnectionMoveError("outdated", `My Cloud needs an update before it can take ${item.label}, which only some of your bots use. Nothing was sent for it. It updates by itself.`);
+      if (restricted && there && there.selectedOnly !== true) throw new ConnectionMoveError("refused", `${item.label} is already on My Cloud and every bot there can use it. Nothing was sent for it. Choose its bots in My Cloud first, then try again.`, true);
+      if (restricted && there && !cloud.mcpAccessReplace) throw new ConnectionMoveError("outdated", `My Cloud needs an update before it can replace ${item.label} without changing who can use it. Nothing was sent for it.`);
       const missing = item.launcher && !cloud.commands.includes(item.launcher) ? item.launcher : null;
       const runsOn = record(marked) ? marked : item.runsHere || missing ? collected.computer : null;
       const keysField = Array.isArray(keys) && keys.length ? { vaultKeys: keys } : {};
       let saved;
-      if (cloud.connections.some((theirs) => theirs.id === item.id)) {
-        saved = await target.call("PUT", `/api/mcp/servers/${name}`, { ...definition, enabled: enabled === true, runsOn, ...keysField });
+      if (there) {
+        saved = await target.call("PUT", `/api/mcp/servers/${name}`, { ...definition, enabled: enabled === true, runsOn, ...keysField, ...(restricted ? { requireSelectedOnly: true } : {}) });
       } else {
-        saved = await target.call("POST", "/api/mcp/servers", { name, ...definition, ...(runsOn ? { runsOn } : {}), ...keysField });
+        // Restricted: saved selected-only with no bot chosen, and left off until that is durable; the bots that may use it get their own grant when they move.
+        saved = await target.call("POST", "/api/mcp/servers", { name, ...definition, ...(runsOn ? { runsOn } : {}), ...(restricted ? { access: { mode: "none" } } : {}), ...keysField });
+        if (saved.ok && restricted && !record(saved.body?.access)) throw new ConnectionMoveError("refused", `My Cloud did not confirm that ${item.label} stays chosen for specific bots, so it was left off.`, true);
         if (saved.ok && enabled === true) saved = await target.call("PATCH", `/api/mcp/servers/${name}`, { enabled: true });
       }
       if (!saved.ok) throw refused(saved, `My Cloud did not take ${item.label}.`);

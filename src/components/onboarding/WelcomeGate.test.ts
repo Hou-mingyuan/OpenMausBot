@@ -1,9 +1,8 @@
 import { createElement, isValidElement, type EffectCallback, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EMPTY_ONBOARDING, LOCAL_VIEWER, WELCOME_VERSION, type WelcomeViewer } from "@/lib/onboarding";
+import { GOAL_DEFERRED, GOAL_FINISHED, EMPTY_ONBOARDING, LOCAL_VIEWER, WELCOME_VERSION, type WelcomeViewer } from "@/lib/onboarding";
 import { setLocale } from "@/lib/i18n";
-import { WELCOME_DRAFT_KEY } from "@/lib/welcome-draft";
 
 const fixture = vi.hoisted(() => ({ values: [] as unknown[], index: 0, effects: [] as EffectCallback[] }));
 vi.mock("react", async (original) => ({
@@ -23,6 +22,7 @@ const store = vi.hoisted(() => ({ state: {} as Record<string, unknown>, dispatch
 vi.mock("@/state/store", () => ({ api: store.api, useStore: () => ({ state: store.state, dispatch: store.dispatch }) }));
 vi.mock("@/lib/analytics", () => ({ emailGateDone: () => false }));
 // The gate's job is choosing; the flow itself has its own recipe.
+vi.mock("./FirstAiScreen", () => ({ aiReadyForChat: (instance: { ready: boolean }) => instance.ready }));
 vi.mock("./WelcomeFlow", () => ({ WelcomeFlow: () => null }));
 vi.mock("@/components/Avatar", () => ({ MausAvatar: () => null }));
 import { SharedWorkspaceHint } from "./SharedWorkspaceHint";
@@ -80,15 +80,36 @@ describe("who gets the welcome flow", () => {
     vi.stubGlobal("window", LOCAL_PAGE);
     const { tree } = gate(LOCAL_VIEWER);
     expect(tree?.type).toBe(WelcomeFlow);
-    expect(tree?.props).toMatchObject({ hosted: false, replay: false });
+    expect(tree?.props).toMatchObject({ hosted: false });
   });
 
-  it("lands in the chat with the bot the person chose on the Chief screen", () => {
+  it("offers deferred goals only after setup, before the first task, once", () => {
+    const record = { ...EMPTY_ONBOARDING, completedAt: "2026-12-10", version: WELCOME_VERSION, hintsSeen: [GOAL_DEFERRED] };
+    store.state = { ...store.state, config: { onboarding: record }, hydrated: true, instances: [] };
+    expect(gate(LOCAL_VIEWER).tree).toBeNull();
+    store.state.instances = [{ ready: true }];
+    store.state.appSettingsOpen = true;
+    expect(gate(LOCAL_VIEWER).tree).toBeNull();
+    store.state.appSettingsOpen = false;
+    record.firstTurnAt = "2026-12-12";
+    expect(gate(LOCAL_VIEWER).tree).toBeNull();
+    delete record.firstTurnAt;
+    record.hintsSeen.push(GOAL_FINISHED);
+    expect(gate(LOCAL_VIEWER).tree).toBeNull();
+    record.hintsSeen.pop();
+    const { tree } = gate(LOCAL_VIEWER);
+    expect(tree?.props.deferred).toBe(true);
+    tree?.props.onDone?.("room");
+    expect(gate(LOCAL_VIEWER).tree).toBeNull();
+  });
+
+  it("lands in the chat with the MausBot the first run introduced", () => {
     vi.stubGlobal("window", LOCAL_PAGE);
-    store.state = { ...store.state, bots: [{ id: "maus", chiefOfStaff: true }, { id: "research" }] };
-    gate(LOCAL_VIEWER).tree!.props.onDone!("research");
-    expect(store.dispatch).toHaveBeenCalledWith({ type: "select", id: "research" });
-    expect(store.dispatch).toHaveBeenCalledWith({ type: "toggleWelcome", open: false });
+    store.state = { ...store.state, bots: [{ id: "research", chiefOfStaff: true }, { id: "maus" }] };
+    const { tree } = gate(LOCAL_VIEWER);
+    tree!.props.onDone!("maus");
+    expect(store.dispatch).toHaveBeenCalledExactlyOnceWith({ type: "select", id: "maus" });
+    expect(gate(LOCAL_VIEWER).tree, "and is gone").toBeNull();
   });
 
   it("with no choice made, lands with the Chief of Staff wherever it sits in the list, else the first bot", () => {
@@ -113,17 +134,11 @@ describe("who gets the welcome flow", () => {
     vi.stubGlobal("window", LOCAL_PAGE);
     store.state = { ...store.state, bots: [{ id: "first" }] };
     gate(LOCAL_VIEWER).tree!.props.onDone!(null);
-    expect(store.dispatch).toHaveBeenCalledWith({ type: "toggleWelcome", open: false });
+    expect(store.dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "toggleTour" }));
     // Reloaded: the welcome is saved as done, and nothing opens in its place.
     fixture.values = [];
     store.state = { ...store.state, config: { onboarding: { ...EMPTY_ONBOARDING, completedAt: "2026-10-23T00:00:00.000Z", version: WELCOME_VERSION } } };
     expect(gate(LOCAL_VIEWER).tree).toBeNull();
-    // A replay from Settings closes the same way, and stays where the person was unless they chose a bot.
-    store.dispatch.mockReset();
-    store.state = { ...store.state, welcomeOpen: true };
-    gate(LOCAL_VIEWER).tree!.props.onDone!(null);
-    expect(store.dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "toggleTour" }));
-    expect(store.dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "select" }));
   });
 
   it("opens the hosted beat set for a hosted workspace's admin", () => {
@@ -135,8 +150,6 @@ describe("who gets the welcome flow", () => {
   it("leaves an OMB Cloud home's first run to its engine sign-in", () => {
     vi.stubGlobal("window", REMOTE_PAGE);
     expect(gate({ hosted: false, canSave: true, cloudHome: true }).tree).toBeNull();
-    store.state = { ...store.state, welcomeOpen: true };
-    expect(gate({ hosted: false, canSave: true, cloudHome: true }).tree?.type).toBe(WelcomeFlow);
   });
 
   it("gives a hosted member a note instead, and nothing that writes the workspace config", async () => {
@@ -180,10 +193,6 @@ describe("who gets the welcome flow", () => {
     const { tree, html } = gate({ hosted: false, canSave: false });
     expect(tree).toBeNull();
     expect(html).toBe("");
-    store.state = { ...store.state, welcomeOpen: true };
-    const replay = gate({ hosted: false, canSave: false }).tree!;
-    expect(replay.type).toBe(WelcomeFlow);
-    expect(replay.props).toMatchObject({ hosted: false, replay: true });
   });
 
   it("treats a hosted workspace opened inside the desktop app like a browser", () => {
@@ -217,18 +226,6 @@ describe("who gets the welcome flow", () => {
     expect(gate(LOCAL_VIEWER).tree).not.toBeNull();
     store.state = { ...store.state, appSettingsOpen: false, appSettingsSection: "cloudAccount" };
     expect(gate(LOCAL_VIEWER).tree).not.toBeNull();
-  });
-
-  it("forgets a welcome draft once the welcome is done, however it was finished", () => {
-    vi.stubGlobal("window", LOCAL_PAGE);
-    localStorage.setItem(WELCOME_DRAFT_KEY, "kept");
-    gate(LOCAL_VIEWER);
-    for (const effect of fixture.effects) effect();
-    expect(localStorage.getItem(WELCOME_DRAFT_KEY), "a welcome still due keeps its draft").toBe("kept");
-    store.state = { ...store.state, config: { onboarding: { ...EMPTY_ONBOARDING, completedAt: "2026-10-23T00:00:00.000Z", version: WELCOME_VERSION } } };
-    gate(LOCAL_VIEWER);
-    for (const effect of fixture.effects) effect();
-    expect(localStorage.getItem(WELCOME_DRAFT_KEY)).toBeNull();
   });
 
   it("steps aside while Settings is open on the organization sign-in it offers, and is back after", () => {

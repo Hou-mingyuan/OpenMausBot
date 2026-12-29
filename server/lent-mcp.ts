@@ -15,10 +15,11 @@ import type { McpServerSpec } from "./contracts.ts";
 import { augmentedPath } from "./env-path.ts";
 import { deviceWord, type LentPlatform } from "./lent-computers.ts";
 import type { McpProbeResult } from "./mcp-probe.ts";
-import { isRemoteMcpServer, mcpServerServes, parseStoredMcpServer, type McpRunsOn, type StoredMcpServer } from "./mcp-registry.ts";
+import { isRemoteMcpServer, mcpSelectionFacts, mcpServerServes, parseStoredMcpServer, type McpRunsOn, type StoredMcpServer } from "./mcp-registry.ts";
 import { PASS } from "./routes/table.ts";
 import type { LentMcpServer, McpCaller, SharedComputers } from "./shared-computers.ts";
 import type { McpKeys } from "./vault/mcp-keys.ts";
+import { mcpSelectionAllows } from "../shared/mcp-bot-access.ts";
 
 export const LENT_MCP_PATH = "/api/internal/lent/mcp/";
 export const isLentMcpPath = (path: string): boolean => path.startsWith(LENT_MCP_PATH);
@@ -85,15 +86,15 @@ export function lentDefinition(name: string, server: StoredMcpServer): LentMcpSe
 const definitionKey = (definition: LentMcpServer) => createHash("sha256").update(JSON.stringify(definition)).digest("hex");
 
 type ElsewhereServer = StoredMcpServer & { runsOn: McpRunsOn };
-type Bot = { id: string; name?: string; color?: string; mcpServers?: string[]; toolScope?: unknown };
+type Bot = { id: string; name?: string; color?: string; mcpServers?: string[]; mcpOptIns?: string[]; toolScope?: unknown };
 
 /** The saved servers that run on another computer and that this bot's turns use: on, for this bot, in its list and its
  * tool selection. */
 export function elsewhereServers(cfg: Pick<AppConfig, "mcpServers">, bot: Bot): Array<[string, ElsewhereServer]> {
   return Object.entries(cfg.mcpServers ?? {}).flatMap(([name, raw]): Array<[string, ElsewhereServer]> => {
-    if (bot.mcpServers && !bot.mcpServers.includes(name)) return [];
+    if (!mcpSelectionAllows(bot, { name })) return [];
     const parsed = parseStoredMcpServer(name, raw);
-    if (!parsed.ok || !parsed.server.enabled || !parsed.server.runsOn || !mcpServerServes(parsed.server, bot.id) || !canUseMcpServer(bot.toolScope, name)) return [];
+    if (!parsed.ok || !parsed.server.enabled || !parsed.server.runsOn || !mcpServerServes(parsed.server, bot.id) || !mcpSelectionAllows(bot, mcpSelectionFacts(name, parsed.server)) || !canUseMcpServer(bot.toolScope, name)) return [];
     return [[name, parsed.server as ElsewhereServer]];
   });
 }
@@ -149,6 +150,8 @@ export interface LentMcpDeps {
   notice(turn: Turn): string | null;
   /** The same, for a call the bot made: where the person can allow it on a card, the card goes up too. */
   refusal(turn: Turn): string | null;
+  /** Settles what those read for this turn without holding the event loop, just before they are asked. */
+  ready?(turn: Turn): Promise<void>;
   /** This turn's bearer for LENT_MCP_PATH, minted only while it runs. */
   mint(turn: Turn): string;
   active(turn: Turn): boolean;
@@ -217,6 +220,7 @@ export function createLentMcp(deps: LentMcpDeps) {
     const mine = bot ? servers(bot) : {};
     const server = Object.hasOwn(mine, name) ? mine[name] : undefined;
     if (!server) return refuse(`${name} isn't one of your MCP servers on another computer now.`);
+    await deps.ready?.(turn);
     const principal = deps.principal(turn);
     if (!principal) return refuse((method === "tools/call" ? deps.refusal(turn) : deps.notice(turn)) ?? `This conversation can't use ${server.runsOn.label}.`);
     const state = lentState(deps.computers, principal, server);
@@ -243,6 +247,8 @@ export function createLentMcp(deps: LentMcpDeps) {
 
     /** A turn's servers that run on a lent computer it may use now, as servers at this server's address. One it can't
      * reach is left out, and lines() says why. */
+    /** Whether mounts() asks the lending gates for this bot: it has a server on another computer. */
+    elsewhere(bot: Bot): boolean { return Object.keys(servers(bot)).length > 0; },
     mounts(bot: Bot, turn: Turn): Record<string, McpServerSpec> {
       const elsewhere = Object.entries(servers(bot));
       const principal = elsewhere.length ? deps.principal(turn) : null;

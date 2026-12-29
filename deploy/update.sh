@@ -41,6 +41,8 @@ REPO="ghcr.io/milind-soni/openmausbot"
 PINNED="^ghcr\.io/milind-soni/openmausbot@sha256:[0-9a-f]{64}$"
 STABLE_URL=${OMB_STABLE_URL:-https://raw.githubusercontent.com/milind-soni/OpenMausBot/channels/stable.json}
 NEWEST_URL=${OMB_NEWEST_URL:-https://api.github.com/repos/milind-soni/OpenMausBot/releases/latest}
+# This repository's files, one folder per tag: where the installer takes the ones it places from.
+FILES_URL=${OMB_UPDATE_FILES_URL:-https://raw.githubusercontent.com/milind-soni/OpenMausBot}
 SERVICE=${OMB_UPDATE_SERVICE:-omb}
 # A healthy server answers within seconds of starting; two minutes leaves room for a slow first start after an update,
 # and is how long the server is down before a version that never answers is rolled back. OMB_UPDATE_WAIT_S for more.
@@ -74,6 +76,13 @@ LAST="$STATE/last"
 LOCK="$STATE/lock"
 LOG="$STATE/update.log"
 cd "$DIR" 2>/dev/null || { printf '%s\n' "There is no folder $DIR."; exit 4; }
+# How the messages name this script: a command that works as it is printed, in any folder.
+if [ -x update.sh ]; then SELF=$(printf '%q' "$PWD/update.sh")
+else
+  case "$0" in /*) SELF=$0 ;; *) SELF="$OLDPWD/$0" ;; esac
+  SELF="bash $(printf '%q' "$SELF") --dir $(printf '%q' "$PWD")"
+fi
+if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ]; then SELF="sudo $SELF"; fi
 # The pin is read from .env, never from the shell that happens to run this.
 unset OMB_IMAGE
 # A rootless Podman install (deploy/podman/install.sh) runs the server as its user's own systemd service, from the Quadlet
@@ -116,6 +125,20 @@ inspect() { docker inspect -f "$1" "$2" 2>/dev/null; }
 image_id() { docker image inspect -f '{{.Id}}' "$1" 2>/dev/null; }
 published_ref() { docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$1" 2>/dev/null | grep "^$REPO@" | head -n 1; }
 # The released version an image is labelled with; nothing for a build of main, whose label is the branch.
+# The bots' sandbox (deploy/install.sh): an image that has it says OMB_SERVER_IMAGE=1 (OMB_IMAGE=server in builds from
+# before the rename), as the installer's image_has_sandbox reads it; scripts/server-installer.test.ts holds them equal.
+image_has_sandbox() {
+  case "$(docker image inspect -f '{{json .Config.Env}}' "$1" 2>/dev/null || true)" in
+    *'"OMB_SERVER_IMAGE=1"'* | *'"OMB_IMAGE=server"'*) return 0 ;;
+  esac
+  return 1
+}
+# An install the installer set up with the sandbox: its Compose files include compose.box.yaml, which runs the server
+# under the host's sandbox profiles and requires the sandbox.
+install_has_sandbox() {
+  case ":${COMPOSE_FILE:-$(sed -n 's/^COMPOSE_FILE=//p' .env 2>/dev/null | tail -n 1)}:" in *:compose.box.yaml:*) return 0 ;; esac
+  return 1
+}
 image_version() { docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$1" 2>/dev/null | sed -n 's/^v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p'; }
 if [ -n "$UNIT" ]; then
   # The unit's name is its container's: openmausbot.container runs openmausbot.service, container openmausbot.
@@ -258,7 +281,8 @@ file_owner() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null; }
 unsafe_path() {
   local path owner
   for path in "$STATE" "$JOURNAL" "$JOURNAL.tmp" "$LAST" "$LAST.tmp" "$LOCK" "$LOG" "$STATE/env.before" "$STATE/env.absent" \
-    "$STATE/compose.yaml.before" "$STATE/Caddyfile.before" .env .env.update.tmp compose.yaml compose.yaml.update.tmp Caddyfile Caddyfile.update.tmp; do
+    "$STATE/compose.yaml.before" "$STATE/Caddyfile.before" "$STATE/openmausbot.before" .env .env.update.tmp compose.yaml compose.yaml.update.tmp \
+    Caddyfile Caddyfile.update.tmp openmausbot.update.tmp; do
     if [ -L "$path" ]; then printf '%s is a link' "${path#"$DIR"/}"; return 0; fi
   done
   if [ -d "$STATE" ]; then
@@ -386,16 +410,30 @@ pin_image() { # writes OMB_IMAGE=<ref> into .env, keeping every other line and t
   if [ -f .env ]; then cp -p .env "$tmp" && grep -v '^OMB_IMAGE=' .env >"$tmp"; else : >"$tmp" && chmod 600 "$tmp"; fi
   printf 'OMB_IMAGE=%s\n' "$1" >>"$tmp" && mv "$tmp" .env
 }
+# SECURITY: a version without the bots' sandbox, put back by a rollback, ignores compose.box.yaml's OMB_BOT_BOX=required
+# and would run every bot unconfined under its profiles (made for the sandbox, so looser than Docker's own). The rollback
+# takes compose.box.yaml out of .env's COMPOSE_FILE then, and says so; the installer run again puts it back.
+drop_sandbox_settings() {
+  local files kept tmp="$DIR/.env.update.tmp"
+  install_has_sandbox && ! image_has_sandbox "$J_previous_id" || return 0
+  files=$(sed -n 's/^COMPOSE_FILE=//p' .env | tail -n 1)
+  kept=$(printf '%s\n' "$files" | tr ':' '\n' | { grep -vx 'compose.box.yaml' || true; } | paste -sd: -)
+  cp -p .env "$tmp" && { grep -v '^COMPOSE_FILE=' .env || true; } >"$tmp" || return 1
+  if [ -n "$kept" ]; then printf 'COMPOSE_FILE=%s\n' "$kept" >>"$tmp"; fi
+  mv "$tmp" .env
+  say "$(old_name) has no bots' sandbox, so its settings (compose.box.yaml) were taken out of .env: its bots run beside the server, as they did before. Run the install command again once you update to a version with the sandbox."
+}
 keep_env() {
-  rm -f "$STATE/env.before" "$STATE/env.absent" "$STATE/compose.yaml.before" "$STATE/Caddyfile.before"
+  rm -f "$STATE/env.before" "$STATE/env.absent" "$STATE/compose.yaml.before" "$STATE/Caddyfile.before" "$STATE/openmausbot.before"
   if [ -f .env ]; then cp -p .env "$STATE/env.before" && chmod 600 "$STATE/env.before"; else : >"$STATE/env.absent"; fi
 }
-# The settings go back with the data, and with them the installer's files when this update moved them.
+# The settings go back with the data, and with them the installer's files when this update moved or renewed them.
 restore_env() {
   if [ -f "$STATE/env.before" ]; then cp -p "$STATE/env.before" "$DIR/.env.update.tmp" && mv "$DIR/.env.update.tmp" .env
   elif [ -f "$STATE/env.absent" ]; then rm -f .env; fi
   local file
-  for file in compose.yaml Caddyfile; do
+  for file in compose.yaml Caddyfile openmausbot; do
+    if [ "$file" = openmausbot ] && ! installer_command; then continue; fi
     if [ -f "$STATE/$file.before" ]; then cp -p "$STATE/$file.before" "$DIR/$file.update.tmp" && mv "$DIR/$file.update.tmp" "$file"; fi
   done
 }
@@ -405,6 +443,8 @@ restore_env() {
 # containers looked healthy. The installer rewrites its own two files at every run; an update does the same, with the
 # copies below, which are the installer's own (scripts/server-installer.test.ts keeps them equal).
 INSTALLER_MARK="# Written by MausBot's installer (deploy/install.sh)"
+# The openmausbot command beside the server, when it is the installer's: never a link, nor a file of the owner's own.
+installer_command() { [ -f openmausbot ] && [ ! -L openmausbot ] && grep -qF "$INSTALLER_MARK" openmausbot; }
 old_installer_layout() { [ -f compose.yaml ] && grep -qF "$INSTALLER_MARK" compose.yaml && grep -q '^ *network_mode: "service:omb"' compose.yaml; }
 # A Compose file of this repository's (path B) with Caddy in the server's network: `git pull` brings the current one.
 old_repository_layout() { [ -f docker-compose.yml ] && grep -q '^ *network_mode: "service:omb"' docker-compose.yml; }
@@ -412,6 +452,28 @@ move_installer_layout() {
   cp -p compose.yaml "$STATE/compose.yaml.before" && cp -p Caddyfile "$STATE/Caddyfile.before" || return 1
   installer_compose >compose.yaml.update.tmp && mv compose.yaml.update.tmp compose.yaml &&
     installer_caddyfile >Caddyfile.update.tmp && mv Caddyfile.update.tmp Caddyfile
+}
+# The 404 for the platform admin route is a second wall: the server refuses that route through any proxy anyway. So a
+# Caddyfile with no single bare `handle {` to put it before (one edited by hand), or one Caddy refuses with it (checked
+# in a one-off Caddy container, `--no-deps` so the server stays down), is left as it was, and the update goes on.
+protect_platform_admin() {
+  rm -f "$STATE/Caddyfile.before"
+  cp -p Caddyfile Caddyfile.update.tmp && installer_caddyfile | awk '
+    NR == FNR {
+      if (/^[[:space:]]*@platform_admin /) copying = 1
+      if (copying) rule = rule $0 ORS
+      if (copying && /^[[:space:]]*}/) copying = 0
+      next
+    }
+    /^[[:space:]]*handle[[:space:]]*[{][[:space:]]*$/ { print rule; matches++ }
+    { print }
+    END { if (matches != 1 || !rule) exit 1 }
+  ' - Caddyfile >Caddyfile.update.tmp &&
+    compose run --rm --no-deps -T -v "$PWD/Caddyfile.update.tmp:/etc/caddy/Caddyfile.update:ro" caddy \
+      caddy validate --config /etc/caddy/Caddyfile.update --adapter caddyfile </dev/null >>"$LOG" 2>&1 &&
+    cp -p Caddyfile "$STATE/Caddyfile.before" && mv Caddyfile.update.tmp Caddyfile && return 0
+  rm -f Caddyfile.update.tmp "$STATE/Caddyfile.before"
+  return 1
 }
 installer_compose() {
   cat <<'COMPOSE'
@@ -451,6 +513,10 @@ services:
       OMB_PHONE_RELAY:
       # The licence, when .env sets it. A license.key in the data folder is read first, and again while the server runs.
       OMB_LICENSE_KEY:
+      # Raises the most bots one workspace holds from 100, up to 10000, when .env sets it.
+      OMB_MAX_WORKSPACE_BOTS:
+      # "service": programs on this server, bots' commands and this server's own openmausbot command included, must sign in.
+      OMB_LOOPBACK_TRUST:
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8799/api/health | grep -q openmausbot"]
       interval: 30s
@@ -496,6 +562,14 @@ installer_caddyfile() {
 	# through unchanged: the receiver routes on /hooks/<id>.
 	handle /hooks/* {
 		reverse_proxy unix//run/openmausbot/hooks.sock
+	}
+
+	# The embedded platform's admin route provisions tenants: never from the
+	# internet. The server refuses it through any proxy too unless
+	# OMB_PLATFORM_ADMIN_ORIGIN names an admin origin this edge does not serve.
+	@platform_admin path_regexp ^/api/bots/[^/]+/bot-api/platform/?$
+	handle @platform_admin {
+		respond 404
 	}
 
 	handle {
@@ -630,15 +704,44 @@ doctor_repaired() {
   compose up -d --no-build --force-recreate >>"$LOG" 2>&1
 }
 
+# The installer's `openmausbot` command beside the server becomes the new version's too, as another run of the installer
+# would make it. Its text is in the installer, taken here from the new version's tag in this repository. SECURITY: never
+# from the image: root runs this command on the machine itself, and an image decides only what runs in its container.
+renew_command() {
+  local tmp=openmausbot.update.tmp
+  is_version "$J_version" && fetch "$FILES_URL/v$J_version/deploy/install.sh" && cp -p openmausbot "$tmp" || return 1
+  # Whole or not at all: the text's last line is there, it is the installer's, and it is valid shell.
+  printf '%s\n' "$BODY" | LC_ALL=C awk -v start="<<'COMMAND'" '
+    inside && $0 == "COMMAND" { inside = 0; whole = 1 }
+    inside { print }
+    !whole && index($0, start) { inside = 1 }
+    END { exit !whole }
+  ' >"$tmp" && grep -qF "$INSTALLER_MARK" "$tmp" && sh -n "$tmp" 2>/dev/null || return 1
+  cmp -s "$tmp" openmausbot && return 0
+  if ! cp -p openmausbot "$STATE/openmausbot.before" || ! mv "$tmp" openmausbot; then
+    # A copy a full disk cut short is not one to go back to.
+    rm -f "$STATE/openmausbot.before"
+    return 1
+  fi
+  say "The openmausbot command on this server was renewed too."
+}
+
 finish() {
   cp "$JOURNAL" "$LAST.tmp" && mv "$LAST.tmp" "$LAST"
   rm -f "$JOURNAL"
   say "Updated from $(old_name) to $(new_name)."
+  if installer_command; then
+    # The update is done and stands, so Ctrl-C has nothing to undo here.
+    trap '' INT TERM
+    renew_command || say "Note: the openmausbot command on this server could not be renewed, so it stays the one from before. Running the install command again renews it."
+    rm -f openmausbot.update.tmp
+    trap interrupted INT TERM
+  fi
   if old_repository_layout; then
     say "Note: this docker-compose.yml runs Caddy in the server's network, so HTTPS goes down whenever the server restarts without Caddy (a crash, docker compose restart). git pull brings the current one, then: docker compose up -d"
   fi
   say "The data from before the update is kept in the $STORE volume $J_backup until the next update."
-  say "To go back to it: ./update.sh --rollback"
+  say "To go back to it: $SELF --rollback"
 }
 
 # Puts back the settings, the data and the image from before the update, then says what happened and exits. The journal
@@ -650,11 +753,12 @@ roll_back() { # why, exit code when the old version is back
   say "$why"
   say "Putting back the version and the data from before the update…"
   if ! stop_server; then
-    say "The server could not be stopped (see $LOG), so its data was left as it is. The update's journal is kept: run ./update.sh --rollback again once $STOP_HINT works."
+    say "The server could not be stopped (see $LOG), so its data was left as it is. The update's journal is kept: run $SELF --rollback again once $STOP_HINT works."
     exit 2
   fi
   if ! docker volume inspect "$J_backup" >/dev/null 2>&1; then
     restore_env
+    drop_sandbox_settings
     pin_previous
     compose up -d --no-build >>"$LOG" 2>&1
     rm -f "$JOURNAL" "$LAST"
@@ -664,10 +768,11 @@ roll_back() { # why, exit code when the old version is back
   # The settings go back with the data, never before it: an old version is not started on data a newer one left.
   if ! put_back "$J_backup" "$J_data" "$helper_image" >>"$LOG" 2>&1; then
     say "The data could not be put back from the $STORE volume $J_backup (see $LOG). Neither was changed: the data is as $(new_name) left it, and the volume still holds the copy. The server is stopped."
-    say "Once the cause is fixed (often disk space), ./update.sh --rollback tries again. To run the server on the data as it is instead: $START_HINT (that starts $(new_name) again)."
+    say "Once the cause is fixed (often disk space), $SELF --rollback tries again. To run the server on the data as it is instead: $START_HINT (that starts $(new_name) again)."
     exit 2
   fi
   restore_env
+  drop_sandbox_settings
   pin_previous
   compose up -d --no-build >>"$LOG" 2>&1
   if [ "$(inspect '{{.Image}}' "$(container)")" != "$J_previous_id" ]; then
@@ -716,7 +821,7 @@ earlier_update() {
     update:keep)
       cp "$JOURNAL" "$LAST.tmp" && mv "$LAST.tmp" "$LAST"
       rm -f "$JOURNAL"
-      say "Left as it is. The copy from before that update stays in the $STORE volume $J_backup; ./update.sh --rollback puts it back."
+      say "Left as it is. The copy from before that update stays in the $STORE volume $J_backup; $SELF --rollback puts it back."
       ;;
     *) refuse "Nothing was changed. The unfinished update stays recorded in $JOURNAL, and the next ./update.sh asks again." ;;
   esac
@@ -776,14 +881,14 @@ resolve_target() {
         ;;
       1)
         # No version has been made stable yet: the newest release, as the server's own update check says then.
-        fetch "$NEWEST_URL" || refuse "Could not find the newest release ($NEWEST_URL). Nothing was changed. To name a version yourself: ./update.sh --version X.Y.Z"
+        fetch "$NEWEST_URL" || refuse "Could not find the newest release ($NEWEST_URL). Nothing was changed. To name a version yourself: $SELF --version X.Y.Z"
         J_version=$(printf '%s' "$BODY" | json_top tag_name)
         J_version=${J_version#v}
         is_version "$J_version" || refuse "The newest release names no version this script accepts. Nothing was changed."
         CHANNEL=newest
         J_target="$REPO:v$J_version"
         ;;
-      *) refuse "Could not read the stable channel ($STABLE_URL). Nothing was changed. To name a version yourself: ./update.sh --version X.Y.Z" ;;
+      *) refuse "Could not read the stable channel ($STABLE_URL). Nothing was changed. To name a version yourself: $SELF --version X.Y.Z" ;;
     esac
   fi
 }
@@ -908,7 +1013,7 @@ if [ "$MODE" = check ]; then
 fi
 
 if [ -z "$J_previous" ] && [ "$REPLACE_BUILD" != yes ]; then
-  refuse "This server runs an image built on this machine (docker compose up --build), with whatever ENGINES you baked into it. To stay on your own build: git pull && docker compose up -d --build. To move to the published image instead: ./update.sh --replace-local-build"
+  refuse "This server runs an image built on this machine (docker compose up --build), with whatever ENGINES you baked into it. To stay on your own build: git pull && docker compose up -d --build. To move to the published image instead: $SELF --replace-local-build"
 fi
 
 J_backup=$(new_backup_name)
@@ -938,10 +1043,19 @@ if [ "$J_target_id" = "$J_previous_id" ]; then
   say "This server already runs $(new_name). Nothing to do."
   exit 0
 fi
+# SECURITY: an image without the sandbox ignores OMB_BOT_BOX=required, and under compose.box.yaml's profiles (made for the
+# sandbox, so looser than Docker's own) it would run every bot unconfined. --allow-older does not lift this.
+if install_has_sandbox && ! image_has_sandbox "$J_target_id"; then
+  abandon
+  anyway=" To move to it anyway, first take the sandbox away: run the install command again with --no-sandbox (only on a server you alone sign in to), then run this again."
+  # Not on a server with customers of the SDK, whose keys a bot could then read (serves_customers in deploy/install.sh).
+  if helper "$J_previous_id" "$J_data:/from:ro" -- 'cd /from/.openmausbot && { [ -f platform-v1/runs.db ] || grep -q "\"platform\": {" bot-api.json; }' >/dev/null 2>&1; then anyway=""; fi
+  refuse "This install runs its bots in the sandbox, and $(new_name) has none, so it would run them without it. Nothing was changed.$anyway"
+fi
 if [ "$ALLOW_OLDER" != yes ] && [ -n "$(older_reason)" ]; then
   abandon
   say "$(older_reason)"
-  say "Nothing was changed. To go ahead anyway, with the data copied first: ./update.sh --allow-older${WANT_VERSION:+ --version $WANT_VERSION}${WANT_IMAGE:+ --image $WANT_IMAGE}"
+  say "Nothing was changed. To go ahead anyway, with the data copied first: $SELF --allow-older${WANT_VERSION:+ --version $WANT_VERSION}${WANT_IMAGE:+ --image $WANT_IMAGE}"
   exit 5
 fi
 if [ -z "$UNIT" ] && ! OMB_IMAGE="$J_target" docker compose config 2>/dev/null | grep -qF "image: $J_target"; then
@@ -988,9 +1102,12 @@ phase swap
 rm -f "$LAST"
 drop_older_copies
 say "Starting $(new_name)…"
+refresh_edge=no
 if old_installer_layout; then
   if move_installer_layout; then say "Caddy moves to its own container, so HTTPS stays up whenever the server restarts on its own."
   else roll_back "The installer's compose.yaml and Caddyfile could not be rewritten (see $LOG)." 1; fi
+elif [ -f compose.yaml ] && grep -qF "$INSTALLER_MARK" compose.yaml && [ -f Caddyfile ] && ! grep -qF 'handle @platform_admin' Caddyfile; then
+  if protect_platform_admin; then refresh_edge=yes; fi
 fi
 pin_image "$J_target"
 # Where Caddy waits for a healthy server (a Compose file from before Caddy had its own container), `up` itself waits,
@@ -1000,6 +1117,9 @@ if ! compose up -d --no-build >>"$LOG" 2>&1 && [ "$(inspect '{{.Image}}' "$(cont
   roll_back "$STORE could not start $(new_name) (see $LOG)." 1
 fi
 
+if [ "$refresh_edge" = yes ]; then
+  compose up -d --no-build --no-deps --force-recreate caddy >>"$LOG" 2>&1 || roll_back "Could not reload Caddy (see $LOG)." 1
+fi
 phase wait
 say "Waiting for it to answer and to be able to start bots…"
 if ! wait_healthy "$J_target_id" "$J_version" || ! wait_whole; then

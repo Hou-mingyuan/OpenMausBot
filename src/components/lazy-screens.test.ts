@@ -158,7 +158,7 @@ describe("preloadScreens", () => {
   it("a page on this machine fetches nothing ahead: each screen loads when it opens", () => {
     vi.useFakeTimers();
     const preloads = stubPreloads();
-    expect(preloads.length).toBe(32);
+    expect(preloads.length).toBe(33);
     for (const host of ["127.0.0.1", "localhost", "[::1]"]) preloadScreens(host);
     vi.runAllTimers();
     for (const preload of preloads) expect(preload).not.toHaveBeenCalled();
@@ -223,6 +223,19 @@ describe("preloadScreens", () => {
     for (const preload of preloads) expect(preload).not.toHaveBeenCalled();
   });
 
+  it("fetches one screen at once on a Cloud page, but not on this machine or a metered link", () => {
+    const screen = { preload: vi.fn(async () => null) };
+    for (const host of ["127.0.0.1", "localhost", "[::1]"]) screens.preloadOverNetwork(screen, host);
+    expect(screen.preload).not.toHaveBeenCalled();
+    const origNavigator = globalThis.navigator;
+    vi.stubGlobal("navigator", { ...origNavigator, connection: { saveData: true } });
+    screens.preloadOverNetwork(screen, "cloud.example");
+    expect(screen.preload).not.toHaveBeenCalled();
+    vi.stubGlobal("navigator", origNavigator);
+    screens.preloadOverNetwork(screen, "cloud.example");
+    expect(screen.preload).toHaveBeenCalledTimes(1);
+  });
+
   it("a window opened onto Settings fetches Settings at once, not when idle", async () => {
     let settingsFetched = false;
     vi.resetModules();
@@ -283,6 +296,7 @@ describe("launch bundle", () => {
       "RoutinesPage", "SettingsModal", "ShareTemplateDialog", "ImportDialog", "TeamLibraryPanel", "TeamMapPage", "team-files/TeamFilesPage", "TriggersPage", "WebhookTrigger", "room-panel/RoomPanel",
       "inbox/InboxPanel", "TeamDialog", "TeamSettingsDialog", "VoiceSetupDialog", "usage/TraceView", "bot-access/ShareBotDialog", "CommandAllowlistDialog", "WorkspaceBackupSettings",
       "GroupView", "room-feed/RoomFeedView", "ForkPanel", "WebPanelPage", "TeamWelcome", "cloud-welcome/CloudWelcome", "CloudIntent", "CloudEngineSignIn", "NoEngines", "MemberApps", "skill-burger/SkillBurgerSlot", "published-apps/SiteFrame",
+      "inbox/WaitingCards", "team/TeamDirect", "team/ConnectHere",
     ].map((name) => `components/${name}.tsx`);
     expect(deferred.filter((file) => reached.has(file))).toEqual([]);
     expect(reached.has("lib/template-details.ts"), "the team library brings the YAML parser in").toBe(false);

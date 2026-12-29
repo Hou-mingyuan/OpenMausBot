@@ -36,6 +36,7 @@ function harness(options: { bots?: string[]; on?: boolean } = {}) {
   const dispatcher = createBoardDispatcher({
     board, on: () => h.on, now: () => h.clock, log: () => {},
     roomBots: (groupId) => h.rooms.get(groupId)?.bots ?? null,
+    departmentOf: (botId) => ({ quill: "Marketing", echo: "Marketing", forge: "Engineering" } as Record<string, string>)[botId] ?? "",
     botFree: (botId) => ![...h.running.values()].includes(botId),
     threadWorking: (_groupId, threadId) => h.running.has(threadId),
     capped: () => h.cap,
@@ -48,7 +49,7 @@ function harness(options: { bots?: string[]; on?: boolean } = {}) {
     },
     stoppedResult: () => "Stopped after 3 tries",
   });
-  const add = (title: string, over: { needs?: string[]; forBotId?: string } = {}): BoardItem => {
+  const add = (title: string, over: { needs?: string[]; forBotId?: string; forPerson?: { key: string; name: string }; forDepartment?: string } = {}): BoardItem => {
     h.clock += 1;
     return board.create({ groupId: "g1", title, createdBy: MIRA, ...over }, () => {
       const threadId = `t${++h.opened}`;
@@ -115,7 +116,30 @@ describe("board dispatcher", () => {
     expect(h.started.at(-1)).toMatchObject({ threadId: mine.threadId, botId: "payroll" });
   });
 
-  it("pauses everything at a spend cap until it lifts, counting no attempt", async () => {
+  it("gives a department's piece only to a bot of that department, and none while the room has none", async () => {
+    const { h, dispatcher, add, pastQuiet, state } = harness({ bots: ["quill", "echo"] });
+    const build = add("Build the page", { forDepartment: "Engineering" });
+    const copy = add("Write the copy", { forDepartment: "marketing" });
+    pastQuiet();
+    await dispatcher.tick();
+    expect(h.started.map((start) => [start.threadId, start.botId])).toEqual([[copy.threadId, "quill"]]);
+    expect(state(build.threadId).state).toBe("ready");
+    h.rooms.get("g1")!.bots.push("forge");
+    await dispatcher.tick();
+    expect(h.started.at(-1)).toMatchObject({ threadId: build.threadId, botId: "forge" });
+  });
+
+  it("starts no bot on a person's piece, and does not keep looking for one", async () => {
+    const { h, dispatcher, add, pastQuiet, state } = harness({ bots: ["quill"] });
+    const theirs = add("Build the page", { forPerson: { key: "p_theo", name: "Theo" } });
+    pastQuiet();
+    await dispatcher.tick();
+    expect(h.started).toEqual([]);
+    expect(state(theirs.threadId)).toMatchObject({ state: "ready", forPerson: { key: "p_theo", name: "Theo" } });
+    expect(dispatcher.nextDueAt()).toBeNull();
+  });
+
+  it("pauses everything at a spend cap until it resets, counting no attempt", async () => {
     const { h, dispatcher, add, pastQuiet, after, state } = harness();
     const item = add("Report");
     pastQuiet();
@@ -124,13 +148,42 @@ describe("board dispatcher", () => {
     expect(h.started).toEqual([]);
     expect(state(item.threadId)).toMatchObject({ state: "ready", attempts: 0 });
     expect(dispatcher.nextDueAt()).toBe(h.cap.resetsAt);
-    h.cap = null;
     after(60_000);
     await dispatcher.tick();
-    expect(h.started, "still paused until the cap's reset time").toEqual([]);
+    expect(h.started, "still capped").toEqual([]);
+    h.cap = null;
     after(3_600_000);
     await dispatcher.tick();
     expect(state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+  });
+
+  it("starts the waiting work at its next look once the cap is raised, without waiting for the reset", async () => {
+    const { h, dispatcher, add, pastQuiet, after, state } = harness();
+    const item = add("Report");
+    pastQuiet();
+    h.cap = { resetsAt: h.clock + 30 * 86_400_000 };
+    await dispatcher.tick();
+    h.cap = null;
+    after(1_000);
+    await dispatcher.tick();
+    expect(state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+    expect(dispatcher.nextDueAt(), "no reset to wake up for any more").toBeNull();
+  });
+
+  it("looks again as soon as a raised cap pokes it, not at the reset weeks away", async () => {
+    const { h, dispatcher, add, pastQuiet, state } = harness();
+    const item = add("Report");
+    pastQuiet();
+    h.cap = { resetsAt: h.clock + 30 * 86_400_000 };
+    dispatcher.start();
+    try {
+      await expect.poll(() => dispatcher.nextDueAt()).toBe(h.cap.resetsAt);
+      h.cap = null;
+      dispatcher.poke();
+      await expect.poll(() => state(item.threadId)).toMatchObject({ state: "working", attempts: 1 });
+    } finally {
+      dispatcher.stop();
+    }
   });
 
   it("passes over a bot with no model for ten minutes", async () => {

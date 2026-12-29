@@ -10,6 +10,7 @@ import { t } from "@/lib/i18n";
 import { useListedOnMyCloud } from "@/lib/place-rows";
 import type { Bot } from "@/state/store";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { MovedRow, useMoveBack } from "./MoveBack";
 import { useMoveChanges } from "./MoveChanges";
 import { NotNowButton, PRIMARY_BUTTON } from "./NoticeCard";
 
@@ -102,63 +103,80 @@ export function MoveChooser({ onClose }: { onClose: () => void }) {
 }
 
 /** Whether this computer's bots can move to My Cloud now, read again each time the window is back in front. */
-function useBotMoveState(): BotMoveState | null {
+function useBotMoveState(enabled: boolean): BotMoveState | null {
   const [known, setKnown] = useState<BotMoveState | null>(null);
   useEffect(() => {
     const page = bridge();
-    if (!page?.botMoveState) return;
+    if (!enabled || !page?.botMoveState) { setKnown(null); return; }
     let alive = true;
     const read = () => void page.botMoveState!().then((next) => { if (alive) setKnown(next); }, () => { if (alive) setKnown(null); });
     read();
     window.addEventListener("focus", read);
     return () => { alive = false; window.removeEventListener("focus", read); };
-  }, []);
+  }, [enabled]);
   return known;
 }
 
-/** A bot's own "Move to My Cloud", and the one confirm it opens. */
-export function useMoveToMyCloud() {
-  const known = useBotMoveState();
-  const [asked, setAsked] = useState<Bot | null>(null);
-  const changes = useMoveChanges(asked ? [asked.id] : [], asked?.name ?? null);
+function BotMoveConfirm({ asked, onClose }: { asked: Bot; onClose: () => void }) {
+  const changes = useMoveChanges([asked.id], asked.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const confirm = () => {
     const page = bridge();
-    if (!asked || !page?.moveBots) return;
+    if (!page?.moveBots) return;
     setBusy(true);
     setError(null);
-    void page.moveBots([asked.id], changes.choice ?? undefined).then(() => setAsked(null), (cause: unknown) => setError(ipcErrorText(cause) ?? t("cloudSend.choose.failed"))).finally(() => setBusy(false));
+    void page.moveBots([asked.id], changes.choice ?? undefined).then(onClose, (cause: unknown) => setError(ipcErrorText(cause) ?? t("cloudSend.choose.failed"))).finally(() => setBusy(false));
   };
-  const names = { bot: asked?.name ?? "" };
-  return {
-    items(bot: Bot, item: MenuItem): ReactNode[] {
-      if (!known?.available || bot.defaultBot || bot.movedTo || known.moving.includes(bot.id)) return [];
-      return [item(<Cloud size={16} className="text-ink-secondary" />, t("cloudSend.botMove.menu"), () => { setError(null); setAsked(bot); })];
-    },
-    dialog: <ConfirmDialog open={asked !== null} tone="neutral" icon={<Cloud size={18} />} title={t("cloudSend.botMove.confirmTitle", names)}
+  const names = { bot: asked.name };
+  return <ConfirmDialog open tone="neutral" icon={<Cloud size={18} />} title={t("cloudSend.botMove.confirmTitle", names)}
       body={<span className="flex flex-col gap-2" data-bot-move-confirm="">
         <span>{t("cloudSend.botMove.goes", names)} {t("cloudSend.botMove.dataStays", names)}</span>
         {changes.view}
         {error && <span role="alert" className="text-danger">{error}</span>}
       </span>}
-      confirmLabel={t("cloudSend.botMove.confirm")} pending={busy} onCancel={() => setAsked(null)} onConfirm={confirm} />,
+      confirmLabel={t("cloudSend.botMove.confirm")} pending={busy} onCancel={onClose} onConfirm={confirm} />;
+}
+
+/** A bot's own "Move to My Cloud", and the one confirm it opens. */
+export function useMoveToMyCloud(enabled = true) {
+  const known = useBotMoveState(enabled);
+  const [asked, setAsked] = useState<Bot | null>(null);
+  const can = (bot: Bot) => Boolean(known?.available && !bot.defaultBot && !bot.movedTo && !known.moving.includes(bot.id));
+  const ask = (bot: Bot) => setAsked(bot);
+  return {
+    /** Whether this bot can move to My Cloud now, and the confirm that moves it. `moving`: it is on its way there. */
+    can, ask, moving: (bot: Bot) => Boolean(known?.moving.includes(bot.id)),
+    items(bot: Bot, item: MenuItem): ReactNode[] {
+      return can(bot) ? [item(<Cloud size={16} className="text-ink-secondary" />, t("cloudSend.botMove.menu"), () => ask(bot))] : [];
+    },
+    dialog: asked ? <BotMoveConfirm key={asked.id} asked={asked} onClose={() => setAsked(null)} /> : null,
   };
 }
 
-/** The one row the bots that moved to My Cloud leave in the sidebar: however many there are, it opens My Cloud. */
+/** The one row the bots that moved to My Cloud leave in the sidebar: however many there are, it opens My Cloud. With moves
+ * between places on, one row per bot instead, whose menu brings it back to this computer. */
 export function MovedToMyCloudRow({ bots }: { bots: readonly Bot[] }) {
   // With the one list on, a bot that moved and that My Cloud's rows already list (it keeps its id there) is not said twice.
   const listed = useListedOnMyCloud();
+  const back = useMoveBack();
   const moved = bots.filter((bot) => bot.movedTo?.state === "moved" && bot.movedTo.team.id === MY_CLOUD_TEAM && !listed.has(bot.id));
   if (!moved.length) return null;
   const page = bridge();
+  const open = () => { void page?.openMyCloud?.().catch(() => {}); };
+  // With moves between places on, each bot has its own row and menu, with its way back and its move on it.
+  if (back.on) return <div className="flex flex-col px-2 pb-1">
+    {moved.map((bot) => <MovedRow key={bot.id} back={back} bot={bot} label={t("cloudSend.botMove.movedOne", { bot: bot.name })} data={{ "data-moved-to-my-cloud": 1 }}
+      disabled={!page?.openMyCloud} onOpen={open} />)}
+    {back.dialog}
+  </div>;
   return <div className="flex flex-col px-2 pb-1">
-    <button type="button" data-moved-to-my-cloud={moved.length} disabled={!page?.openMyCloud} onClick={() => { void page?.openMyCloud?.().catch(() => {}); }}
+    <button type="button" data-moved-to-my-cloud={moved.length} disabled={!page?.openMyCloud} onClick={open}
       className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-ink-secondary enabled:hover:bg-menu-hover enabled:hover:text-ink">
       <ArrowRightLeft size={14} aria-hidden="true" className="shrink-0" />
       <span className="truncate" dir="auto">{moved.length === 1 ? t("cloudSend.botMove.movedOne", { bot: moved[0]!.name }) : t("cloudSend.botMove.movedMany", { count: moved.length })}</span>
     </button>
+    {back.dialog}
   </div>;
 }
 

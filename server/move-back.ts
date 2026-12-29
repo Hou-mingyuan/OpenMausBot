@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.ts";
 import type { CloudOwner } from "./cloud-owner-lines.ts";
 import { customMcpServers, type AppConfig } from "./config.ts";
+import { storedMcpSelectionFacts } from "./mcp-registry.ts";
 import type { RequestAuth } from "./request-auth.ts";
 import type { BotRecord } from "./store.ts";
+import { usesFixedMcpList } from "../shared/mcp-bot-access.ts";
 
 /** A routine, webhook or app event by its id and name. */
 export interface MovedAutomation { id: string; name: string }
@@ -22,8 +24,8 @@ export interface ArrivedFacts {
   /** When the hold that brought it began, so a second ask for the same arrival answers the same. */
   hold: number;
   at: number;
-  /** "computer": this computer took it; "cloud": My Cloud took it again. */
-  place: "computer" | "cloud";
+  /** "computer": this computer took it; "cloud": My Cloud took it again; "server": a server of the person's own took it. */
+  place: "computer" | "cloud" | "server";
   /** What was on there and is on here now. */
   on: { routines: MovedAutomation[]; webhooks: MovedAutomation[]; appEvents: MovedAutomation[] };
   /** What was on there and stays off here: a webhook no one can reach on a computer, an app event this computer may not
@@ -70,18 +72,21 @@ export function desktopMainMover(auth: RequestAuth, place: { desktopManaged: boo
 /** The person on their own computer, as a move into it names them: nothing they wrote is stamped with it (`here`). */
 export const thisComputerOwner = (name: string | undefined): CloudOwner => ({ person: "this-computer", name: name?.trim() || "User", here: true });
 
-/** The MCP servers this server would mount for the bot, and which of them run a command on this machine. */
-export function mcpServersHere(cfg: AppConfig, botId: string): { all: string[]; command: string[] } {
-  const servers = customMcpServers(cfg, undefined, botId);
+/** The MCP servers this server would mount for the bot, which of them run a command on this machine, and every selected-only one. */
+export function mcpServersHere(cfg: AppConfig, botId: string): { all: string[]; command: string[]; optIn: string[] } {
+  const optIn = storedMcpSelectionFacts(cfg.mcpServers).filter((server) => server.optIn && !server.bot).map((server) => server.name);
+  const servers = customMcpServers(cfg, { id: botId, mcpOptIns: optIn });
   const all = Object.keys(servers);
-  return { all, command: all.filter((name) => "command" in servers[name]!) };
+  return { all, command: all.filter((name) => "command" in servers[name]!), optIn };
 }
 
 /** What My Cloud keeps when this bot leaves it for a computer: the person's logins, secrets and 1Password, and the
  * connections the bot uses here, which a computer has only once the person connects them there. */
-export function staysOnCloud(bot: Pick<BotRecord, "mcpServers" | "connectorTools"> | null | undefined, held: {
+export function staysOnCloud(bot: Pick<BotRecord, "mcpServers" | "mcpOptIns" | "connectorTools"> | null | undefined, held: {
   logins: number; secrets: number; onePassword: boolean; mcpServers: readonly string[];
+  /** The selected-only ones among `mcpServers`. */
+  mcpOptIn?: readonly string[];
 }): StaysOnCloud {
-  const mcp = bot?.mcpServers ?? held.mcpServers;
+  const mcp = bot && usesFixedMcpList(bot) ? bot.mcpServers : held.mcpServers.filter((name) => !held.mcpOptIn?.includes(name) || bot?.mcpOptIns?.includes(name));
   return { logins: held.logins, secrets: held.secrets, onePassword: held.onePassword, connections: [...new Set([...mcp, ...Object.keys(bot?.connectorTools ?? {})])].sort() };
 }

@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import path from "node:path";
 import test from "node:test";
 
-import { createBrowserPanes, fromAppWindow } from "./browser-pane-main.mjs";
+import { createBrowserPanes, fromAppWindow, panelBoundsInWindow } from "./browser-pane-main.mjs";
 
 const PARTITION = "persist:omb-pane-0123456789abcdef01234567";
 const MSG = "openmausbot:browser-pane";
@@ -16,8 +16,10 @@ function fakeElectron(hints = null) {
   const window = {
     webContents: new EventEmitter(),
     destroyed: false,
+    focused: false,
     children: [],
     isDestroyed() { return this.destroyed; },
+    isFocused() { return this.focused; },
     getContentSize: () => [1400, 900],
     contentView: {
       addChildView(view) { window.children = window.children.filter((child) => child !== view).concat(view); },
@@ -40,6 +42,7 @@ function fakeElectron(hints = null) {
       loadURL(url) { this.loaded.push(url); return Promise.resolve(); },
       setWindowOpenHandler(handler) { this.openHandler = handler; },
       isDestroyed() { return this.closed; },
+      isFocused: () => false,
       close() { this.closed = true; },
       devtoolsClosed: 0,
       closeDevTools() { this.devtoolsClosed++; },
@@ -118,14 +121,14 @@ function fakeWindow() {
   return window;
 }
 
-function setup({ captureMs, keepsRunning = false, hints = null, quitting = () => false } = {}) {
+function setup({ captureMs, keepsRunning = false, hints = null, quitting = () => false, platform } = {}) {
   const electron = fakeElectron(hints);
   let clock = 0;
   const logged = [];
   const parkings = [];
   const createParking = () => { const window = fakeWindow(); parkings.push(window); return window; };
   electron.windowsMade = () => parkings.length + electron.popups.length + electron.views.length;
-  const panes = createBrowserPanes({ createView: electron.createView, createPopup: electron.createPopup, createParking, keepsRunning: () => keepsRunning, quitting, fromPartition: electron.fromPartition, owner: () => (electron.window.destroyed ? null : electron.window), chromeVersion: "146.0.7680.0", now: () => clock, log: (line) => logged.push(line), ...(captureMs ? { captureMs } : {}) });
+  const panes = createBrowserPanes({ createView: electron.createView, createPopup: electron.createPopup, createParking, keepsRunning: () => keepsRunning, quitting, fromPartition: electron.fromPartition, owner: () => (electron.window.destroyed ? null : electron.window), chromeVersion: "146.0.7680.0", now: () => clock, log: (line) => logged.push(line), platform, ...(captureMs ? { captureMs } : {}) });
   electron.parkings = parkings;
   const posted = [];
   const server = { postMessage: (message) => posted.push(message) };
@@ -198,6 +201,21 @@ test("refuses a partition outside the pane pattern, and a profile without an egr
   assert.equal(electron.sessions.size, 0);
 });
 
+test("refuses to create a tab for non-web schemes", async () => {
+  const { send, posted, electron } = setup();
+  send({ op: "open", browser: "bot:a", partition: PARTITION, egress: 41000, downloads: DOWNLOADS, identity: "native" });
+  await tick();
+  send({ op: "create", browser: "bot:a", req: 2, url: "file:///etc/passwd" });
+  send({ op: "create", browser: "bot:a", req: 3, url: "data:text/html,<script>1</script>" });
+  send({ op: "create", browser: "bot:a", req: 4, url: "javascript:alert(1)" });
+  await tick();
+  assert.equal(posted.filter((message) => message.op === "created").length, 0);
+  assert.equal(electron.views.length, 0);
+  const refused = posted.filter((message) => message.op === "answer" && [2, 3, 4].includes(message.req));
+  assert.equal(refused.length, 3);
+  assert.ok(refused.every((message) => typeof message.error?.message === "string" && message.error.message.length > 0));
+});
+
 test("creates a sandboxed view per tab, attaches its debugger and relays its CDP both ways", async () => {
   const { send, last, electron, posted } = setup();
   send({ op: "open", browser: "bot:a", partition: PARTITION, egress: 41000, downloads: DOWNLOADS, identity: "native" });
@@ -261,6 +279,75 @@ test("shows the bot's tab in front over the panel's rectangle and hides it under
   assert.deepEqual(await panes.show({ botId: "a", threadId: null, bounds: { x: 300, y: 120, width: 900, height: 700 }, visible: false }), { shown: false });
   assert.equal(back.visible, false);
   await assert.rejects(panes.show({ botId: "../a", visible: true }), /invalid/);
+});
+
+test("on macOS restores host focus before hiding or closing the focused pane, and still relays input to hidden tabs", async (t) => {
+  const { send, panes, last, electron } = setup({ platform: "darwin" });
+  const win = electron.window;
+  const panel = { botId: "a", bounds: { x: 300, y: 120, width: 900, height: 700 }, visible: true };
+  send({ op: "open", browser: "bot:a", partition: PARTITION, egress: 41000, downloads: DOWNLOADS, identity: "native" });
+  await tick();
+  send({ op: "create", browser: "bot:a", req: 1, url: "about:blank" });
+  send({ op: "create", browser: "bot:a", req: 2, url: "about:blank", background: true });
+  await tick();
+  const showing = panes.show(panel);
+  send({ op: "resolved", req: last("which").req, browser: "bot:a" });
+  await showing;
+  const [view] = electron.views;
+  const contents = view.webContents;
+  const order = [];
+  win.focused = true;
+  win.webContents.isDestroyed = () => false;
+  win.webContents.focus = () => order.push("host focus");
+  contents.isFocused = () => true;
+  t.mock.method(view, "setVisible", (visible) => { view.visible = visible; order.push(visible ? "show" : "hide"); });
+  t.mock.method(contents, "close", () => { contents.closed = true; order.push("close"); });
+
+  const beforeInput = contents.debugger.sent.length;
+  send({ op: "front", browser: "bot:a", tab: "p2" });
+  assert.deepEqual(order, ["host focus", "hide"]);
+  assert.equal(electron.views[1].visible, true);
+  await panes.show({ ...panel, visible: false });
+  assert.equal(order.filter((event) => event === "host focus").length, 1);
+
+  const params = { text: "synthetic-password" };
+  send({ op: "cdp", browser: "bot:a", req: 3, tab: "p1", method: "Input.insertText", params });
+  await tick();
+  assert.deepEqual(last("answer"), { type: MSG, op: "answer", browser: "bot:a", req: 3, result: {} });
+  assert.deepEqual(contents.debugger.sent.slice(beforeInput), [{ method: "Input.insertText", params, sessionId: undefined }]);
+
+  send({ op: "front", browser: "bot:a", tab: "p1" });
+  order.length = 0;
+  await panes.show(panel);
+  send({ op: "close-tab", browser: "bot:a", tab: "p1" });
+  assert.deepEqual(order, ["show", "host focus", "hide", "close"]);
+});
+
+test("hiding a browser tab leaves focus alone when the tab or its host is unfocused, or on other platforms", async () => {
+  for (const { platform, windowFocused, paneFocused } of [
+    { platform: "darwin", windowFocused: true, paneFocused: false },
+    { platform: "darwin", windowFocused: false, paneFocused: true },
+    { platform: "linux", windowFocused: true, paneFocused: true },
+  ]) {
+    const { send, panes, last, electron } = setup({ platform });
+    send({ op: "open", browser: "bot:a", partition: PARTITION, egress: 41000, downloads: DOWNLOADS, identity: "native" });
+    await tick();
+    send({ op: "create", browser: "bot:a", req: 1, url: "about:blank" });
+    await tick();
+    const showing = panes.show({ botId: "a", bounds: { x: 300, y: 120, width: 900, height: 700 }, visible: true });
+    send({ op: "resolved", req: last("which").req, browser: "bot:a" });
+    await showing;
+    const [view] = electron.views;
+    const win = electron.window;
+    let focusCalls = 0;
+    win.focused = windowFocused;
+    win.webContents.isDestroyed = () => false;
+    win.webContents.focus = () => focusCalls++;
+    view.webContents.isFocused = () => paneFocused;
+    await panes.show({ botId: "a", visible: false });
+    assert.equal(view.visible, false);
+    assert.equal(focusCalls, 0, JSON.stringify({ platform, windowFocused, paneFocused }));
+  }
 });
 
 test("makes a page's popup another tab of the same profile, with its opener", async () => {
@@ -542,6 +629,7 @@ test("writes an import's cookies into the pane partition and counts what Chromiu
   // A cookie Chromium would not hold, or another partition, never reaches cookies.set.
   send({ op: "set-cookies", req: 8, partition: "persist:someone-else", cookies: [cookie] });
   send({ op: "set-cookies", req: 9, partition: PARTITION, cookies: [{ ...cookie, value: "x".repeat(5000) }] });
+  send({ op: "set-cookies", req: 10, cookies: [cookie] });
   await tick();
   assert.equal(last("cookies-set").req, 7);
   const said = JSON.stringify([logged, posted.filter((message) => message.op !== "set-cookies")]);
@@ -858,4 +946,33 @@ test("a turn's preview tick under an open alert never holds the bot's navigate: 
   const methods = contents.debugger.sent.map((command) => command.method);
   assert.deepEqual(methods.slice(0, 2), ["Page.handleJavaScriptDialog", "Page.navigate"]);
   assert.ok(methods.includes("Page.startScreencast"));
+});
+
+test("places the pane in window pixels when the app window is zoomed", async () => {
+  const { send, panes, posted, electron } = setup();
+  let zoom = 1.5;
+  electron.window.webContents.getZoomFactor = () => zoom;
+  send({ op: "open", browser: "bot:a", partition: PARTITION, egress: 41000, downloads: DOWNLOADS, identity: "native" });
+  await tick();
+  send({ op: "create", browser: "bot:a", req: 1, url: "about:blank" });
+  await tick();
+  // At 150% the panel's 200,80 600x400 CSS box covers 300,120 900x600 of the window.
+  const showing = panes.show({ botId: "a", threadId: null, bounds: { x: 200, y: 80, width: 600, height: 400 }, visible: true });
+  send({ op: "resolved", req: posted.find((message) => message.op === "which").req, browser: "bot:a" });
+  assert.deepEqual(await showing, { shown: true });
+  const [pane] = electron.views;
+  assert.deepEqual(pane.bounds, { x: 300, y: 120, width: 900, height: 600 });
+
+  // At 50% the panel sends a larger CSS box for the same window, and it is not cut at the window's edge.
+  zoom = 0.5;
+  await panes.show({ botId: "a", threadId: null, bounds: { x: 1000, y: 600, width: 1600, height: 1000 }, visible: true });
+  assert.deepEqual(pane.bounds, { x: 500, y: 300, width: 800, height: 500 });
+});
+
+test("scales a panel box by each edge, and leaves it as it is at 100% or with no usable zoom", () => {
+  assert.deepEqual(panelBoundsInWindow({ x: 1, y: 1, width: 1, height: 1 }, 1.25), { x: 1, y: 1, width: 2, height: 2 });
+  assert.deepEqual(panelBoundsInWindow({ x: 10, y: 20, width: 300, height: 200 }, 1.1), { x: 11, y: 22, width: 330, height: 220 });
+  const box = { x: 10, y: 20, width: 30, height: 40 };
+  for (const factor of [1, 0, -1, Number.NaN, undefined]) assert.equal(panelBoundsInWindow(box, factor), box);
+  assert.equal(panelBoundsInWindow(null, 1.5), null);
 });

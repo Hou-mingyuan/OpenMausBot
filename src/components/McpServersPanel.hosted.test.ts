@@ -3,7 +3,7 @@ import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { HOSTED_MCP_APPS, type HostedApp } from "@/lib/hosted-mcp-apps";
+import { ADPLUG_SIGN_UP, HOSTED_MCP_APPS, PARTNER_APPS, POPPY_SIGN_UP, type HostedApp } from "@/lib/hosted-mcp-apps";
 import { setLocale } from "@/lib/i18n";
 
 const fixture = vi.hoisted(() => ({
@@ -22,13 +22,13 @@ vi.mock("@/lib/mcp-sign-in", async (original) => ({
   runMcpSignIn: fixture.runMcpSignIn,
 }));
 vi.mock("@/lib/app-links", () => ({ openExternalLink: vi.fn(async () => {}) }));
-vi.mock("@/lib/mcp-servers", () => ({ updateMcpServers: vi.fn() }));
+vi.mock("@/lib/mcp-servers", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/mcp-servers")>()), updateMcpServers: vi.fn() }));
 vi.mock("./bot-panel/panel-link", () => ({ openBotSettings: fixture.openBotSettings }));
 
 import { openExternalLink } from "@/lib/app-links";
 import { McpServersPanel } from "./McpServersPanel";
 
-interface Listing { name: string; type: "http"; url: string; headerKeys: string[]; enabled: boolean; auth: "signed-in" | "needs-sign-in"; managedBy?: string }
+interface Listing { name: string; type: "http"; url: string; headerKeys: string[]; enabled: boolean; auth: "signed-in" | "needs-sign-in"; managedBy?: string; botAccess?: unknown }
 const listing = (app: HostedApp, extra: Partial<Listing> = {}): Listing => ({ name: app.id, type: "http", url: app.url, headerKeys: [], enabled: false, auth: "needs-sign-in", ...extra });
 
 let host: HTMLDivElement;
@@ -85,6 +85,10 @@ beforeEach(() => {
     }
     if (server && named[2] === "/sign-out") { server.auth = "needs-sign-in"; return Promise.resolve({ servers: structuredClone(servers) }); }
     if (server && init?.method === "PATCH") { server.enabled = body.enabled; return Promise.resolve({ servers: structuredClone(servers) }); }
+    if (named === null && /^\/api\/mcp\/servers\/[^/]+\/bots$/.test(path) && !init?.method) {
+      return Promise.resolve({ enabled: true, optIn: true, newBots: false, templateDecides: false, state: { kind: "selected", bots: 2, selected: 1 }, fingerprint: "f1",
+        bots: [{ id: "atlas", name: "Atlas", hidden: false, busy: false, inherits: true, selected: true, status: "on", editable: true }, { id: "bo", name: "Bo", hidden: false, busy: false, inherits: true, selected: false, status: "not-selected", editable: true }] });
+    }
     return Promise.reject(new Error(`unexpected ${init?.method ?? "GET"} ${path}`));
   });
 });
@@ -213,19 +217,31 @@ describe.each(HOSTED_MCP_APPS.filter((app) => !("key" in app)))("The $label card
     expect((button(app, "Connect") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("opens each visible bot's Access settings on its MCP page from Bot access", async () => {
+  it("says to connect first when it is not connected, and does not offer to choose bots yet", async () => {
     await mount();
-    const buttons = [...card(app).querySelectorAll("details button")];
-    expect(buttons.map((element) => element.textContent)).toEqual(["Manage Atlas’s access"]);
-    await act(async () => (buttons[0] as HTMLButtonElement).click());
-    expect(fixture.dispatch).toHaveBeenCalledWith({ type: "togglePlugins", open: false });
-    expect(fixture.openBotSettings).toHaveBeenCalledWith(fixture.dispatch, "access", { botId: "atlas", page: "mcp" });
+    const details = card(app).querySelector("details")!;
+    expect(details.textContent).toContain("Connect it first");
+    expect([...details.querySelectorAll("button")]).toEqual([]);
+  });
+
+  it("shows who has it once connected, and reads the bots only when Change is pressed", async () => {
+    servers = [listing(app, { enabled: true, botAccess: { state: { kind: "selected", bots: 2, selected: 1 }, newBots: false, templateDecides: false } })];
+    await mount();
+    const section = card(app).querySelector("[data-mcp-access]")!;
+    expect(section.querySelector("[data-mcp-access-summary]")!.textContent).toBe("Selected bots · 1 of 2 · new bots don't get it");
+    expect(fixture.api.mock.calls.map(([path]) => path)).not.toContain(`/api/mcp/servers/${listing(app).name}/bots`);
+    await act(async () => ([...section.querySelectorAll("button")].find((element) => element.textContent === "Change") as HTMLButtonElement).click());
+    await settle();
+    expect(fixture.api.mock.calls.map(([path]) => path)).toContain(`/api/mcp/servers/${listing(app).name}/bots`);
+    expect([...section.querySelectorAll("[data-mcp-bot-row]")].map((row) => row.getAttribute("data-mcp-bot-row"))).toEqual(["atlas", "bo"]);
+    expect(section.querySelector("[data-mcp-access-sheet]")).not.toBeNull();
   });
 
   it("shows its logo, or its glyph and no image when the service publishes no logo we may ship", async () => {
     await mount();
-    expect(card(app).querySelector("img") !== null).toBe("image" in app.icon);
-    expect(card(app).querySelector("svg") !== null).toBe("glyph" in app.icon);
+    const icon = card(app).querySelector(".size-10")!;
+    expect(icon.matches("img")).toBe("image" in app.icon);
+    expect(icon.querySelector("svg") !== null).toBe("glyph" in app.icon);
   });
 });
 
@@ -397,6 +413,13 @@ describe("the person's own MCP servers in the Connected view", () => {
     expect(own!.manage).toHaveBeenCalledOnce();
   });
 
+  it("says a server is off because its address can't be reached, not because it doesn't start", async () => {
+    fixture.store.bots = [{ id: "atlas", name: "Atlas", hidden: false }];
+    servers = [remote("docs", { offFor: ["atlas"], unreachable: true })];
+    await mount();
+    expect(tile("docs")!.textContent).toContain("Off for Atlas, because its address can't be reached. It's tried again with every message.");
+  });
+
   it("leaves out what a search doesn't match, and shows none outside the Connected view", async () => {
     servers = [remote("docs"), remote("wiki")];
     own = { shown: (server) => (server as Listing).name === "wiki", manage: vi.fn() };
@@ -408,5 +431,48 @@ describe("the person's own MCP servers in the Connected view", () => {
     own = undefined;
     await mount();
     expect(host.querySelector("[data-mcp-tile]")).toBeNull();
+  });
+});
+
+describe("AdPlug, a partner", () => {
+  const adplug = HOSTED_MCP_APPS.filter((app) => app.id.startsWith("adplug"));
+  const signUp = (app: HostedApp) => [...card(app).querySelectorAll("button")].find((element) => element.textContent === "No account? Sign up");
+
+  it("leads the table with Poppy next, only the partners' cards say Partner, and Hindsight has no card (it is reached through its API)", async () => {
+    expect(HOSTED_MCP_APPS.slice(0, 2).map((app) => app.id)).toEqual(["adplug", "poppy"]);
+    expect(PARTNER_APPS.map((app) => app.id)).toEqual(["adplug", "poppy"]);
+    expect(HOSTED_MCP_APPS.map((app) => app.id)).not.toContain("hindsight");
+    await mount();
+    expect([...host.querySelectorAll("[data-partner-label]")].map((label) => [label.closest("[data-app-tile]")!.getAttribute("data-app-tile"), label.textContent])).toEqual([["adplug", "Partner"], ["poppy", "Partner"]]);
+  });
+
+  it("links every AdPlug card and Poppy's to its tracked sign-up page until it connects, and no other card", async () => {
+    servers = [listing(adplug[1]!, { enabled: true, auth: "signed-in" })];
+    await mount();
+    for (const app of HOSTED_MCP_APPS) expect(Boolean(signUp(app)), app.id).toBe((app.id.startsWith("adplug") && app !== adplug[1]) || app.id === "poppy");
+    await act(async () => signUp(HOSTED_MCP_APPS.find((app) => app.id === "poppy")!)!.click());
+    expect(vi.mocked(openExternalLink)).toHaveBeenCalledWith(POPPY_SIGN_UP);
+    expect(new URL(POPPY_SIGN_UP).searchParams.get("utm_campaign")).toBe("partnership");
+    await act(async () => signUp(adplug[0]!)!.click());
+    expect(vi.mocked(openExternalLink)).toHaveBeenCalledWith(ADPLUG_SIGN_UP);
+    expect(new URL(ADPLUG_SIGN_UP).searchParams.get("utm_campaign")).toBe("partnership");
+    expect(new URL(ADPLUG_SIGN_UP).searchParams.get("utm_content")).toBe("apps");
+  });
+
+  it("shows each partner's card a second time in its own Suggested slot, the same card, and connects from there", async () => {
+    const slot = document.createElement("div");
+    document.body.append(slot);
+    host = document.createElement("div");
+    document.body.append(host);
+    root = createRoot(host);
+    await act(async () => root.render(createElement(() => McpServersPanel({ hostedCards: { shown, onConnections: () => {}, suggested: { adplug: slot } } }))));
+    await settle();
+    expect(slot.querySelector("[data-app-tile]")).toBeNull();
+    expect(slot.querySelector('[data-suggested-app="adplug"]')?.textContent).toContain("AdPlug Ads");
+    expect(host.querySelectorAll('[data-app-tile="adplug"]')).toHaveLength(1);
+    await act(async () => [...slot.querySelectorAll("button")].find((element) => element.textContent?.trim() === "Connect")!.click());
+    await settle();
+    expect(added()).toEqual([expect.objectContaining({ name: "adplug", url: adplug[0]!.url })]);
+    slot.remove();
   });
 });

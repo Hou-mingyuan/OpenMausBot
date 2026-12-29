@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { ChevronRight } from "lucide-react";
 import { cn } from "@/lib/cn";
@@ -35,6 +35,8 @@ export interface SidebarMenuItem {
   title?: string;
   onSelect: () => void;
   tourId?: string;
+  /** what the row does when pointed at or focused before it is picked, such as reading a conversation ahead */
+  rowIntent?: Pick<ButtonHTMLAttributes<HTMLButtonElement>, "onPointerEnter" | "onPointerLeave" | "onFocus" | "onBlur">;
 }
 
 const OPEN_DELAY_MS = 80;
@@ -115,9 +117,9 @@ function MenuRows({
 }) {
   return (
     <>
-      {items.map((item) => (
-        <div key={item.key} className={cn("flex flex-col", !dense || item.separatorBefore || item.heading ? "gap-1" : undefined, dense && item.separatorBefore && "pt-1")}>
-          {item.separatorBefore && <div role="separator" className={MENU_ITEM_SEPARATOR} />}
+      {items.map((item, at) => (
+        <div key={item.key} className={cn("flex flex-col", dense ? item.heading && "gap-1" : "gap-[var(--menu-gap)]")}>
+          {item.separatorBefore && at > 0 && <div role="separator" className={cn(MENU_ITEM_SEPARATOR, dense && "my-1")} />}
           {item.heading && <div className={MENU_HEADING}>{item.heading}</div>}
           <button
             type="button"
@@ -130,11 +132,13 @@ function MenuRows({
             aria-haspopup={item.submenu ? "menu" : undefined}
             aria-expanded={item.submenu ? openSubmenu === item.key : undefined}
             onClick={(event) => onItem(item, event.currentTarget, event.detail === 0)}
-            onPointerEnter={(event) => onRowEnter?.(item, event.currentTarget, { x: event.clientX, y: event.clientY })}
-            onPointerLeave={() => onRowLeave?.(item)}
+            onPointerEnter={(event) => { item.rowIntent?.onPointerEnter?.(event); onRowEnter?.(item, event.currentTarget, { x: event.clientX, y: event.clientY }); }}
+            onPointerLeave={(event) => { item.rowIntent?.onPointerLeave?.(event); onRowLeave?.(item); }}
+            onFocus={item.rowIntent?.onFocus}
+            onBlur={item.rowIntent?.onBlur}
             className={cn(
-              "flex min-h-8 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start text-[14px] leading-5 disabled:opacity-60 focus-visible:bg-menu-hover focus-visible:outline-none",
-              item.large && "min-h-12 py-1.5",
+              "flex min-h-8 w-full items-center gap-2 rounded-lg px-2 py-1.5 text-start touch:min-h-10 text-[14px] leading-5 disabled:opacity-60 focus-visible:bg-menu-hover focus-visible:outline-none",
+              item.large && "h-12",
               item.active || (item.submenu && openSubmenu === item.key && (engaged || dense)) ? "bg-menu-active text-ink" : "text-ink hover:bg-menu-hover",
             )}
           >

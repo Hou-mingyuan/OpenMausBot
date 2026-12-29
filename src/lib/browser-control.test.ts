@@ -82,6 +82,19 @@ describe("taking browser control implicitly", () => {
     expect(h.options.onTakeStatus).not.toHaveBeenCalled();
   });
 
+  it("keeps a touch's probe for the take its tap starts, ahead of the tap, but never takes control for a probe alone", async () => {
+    const h = harness();
+    const probe = (x: number): PreviewStreamInput => ({ type: "probe", x, y: 20 });
+    h.interact(probe(5), probe(10));
+    await settle();
+    expect(h.transport.take).not.toHaveBeenCalled();
+    expect(h.sent).toEqual([]);
+    h.interact(hover, press, lift);
+    await settle();
+    expect(h.transport.take).toHaveBeenCalledOnce();
+    expect(h.sent).toEqual([probe(10), press, lift]);
+  });
+
   it.each<[string, PreviewStreamInput]>([
     ["a scroll", { type: "wheel", x: 1, y: 2, deltaX: 0, deltaY: 40, modifiers: 0 }],
     ["a key", key("keyDown")],
@@ -208,6 +221,21 @@ describe("handing browser control back", () => {
     expect(h.transport.drain.mock.invocationCallOrder[0]).toBeLessThan(h.transport.release.mock.invocationCallOrder[0]!);
     h.interact(press); await settle();
     expect(h.transport.take).toHaveBeenCalledTimes(2);
+  });
+
+  it("counts opening or pinning an extension as activity, so the hand-back waits again", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.interact(press, lift); await settle();
+    vi.advanceTimersByTime(BROWSER_HAND_BACK_MS - 1); await settle();
+    h.interact({ type: "openExtension", id: "abc", popup: true });
+    vi.advanceTimersByTime(BROWSER_HAND_BACK_MS - 1); await settle();
+    h.interact({ type: "pinExtension", id: "abc", pinned: true });
+    vi.advanceTimersByTime(BROWSER_HAND_BACK_MS - 1); await settle();
+    expect(h.transport.release).not.toHaveBeenCalled();
+    expect(h.sent).toEqual(expect.arrayContaining([{ type: "openExtension", id: "abc", popup: true }, { type: "pinExtension", id: "abc", pinned: true }]));
+    vi.advanceTimersByTime(1); await settle();
+    expect(h.transport.release).toHaveBeenCalledOnce();
   });
 
   it("never hands back while a mouse button or key is held down", async () => {

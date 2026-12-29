@@ -9,7 +9,7 @@ import { callTool, type ToolCallContext } from "./drivers/agents-call.ts";
 import { LimitResetClock } from "./limit-resets.ts";
 import { RoutineRequestService, type RoutineRequestMessage, type RoutineRequestOptionCard, type RoutineRequestStore } from "./routine-requests.ts";
 import { RoutineManager } from "./routines.ts";
-import { continueInstructions, createLimitResetRoutes } from "./routes/limit-resets.ts";
+import { continueAfterReset, continueInstructions, createLimitResetRoutes, pickUpInstructions } from "./routes/limit-resets.ts";
 import { PASS, type RouteContext } from "./routes/table.ts";
 
 const NOW = Date.parse("2026-10-19T10:00:00Z");
@@ -33,13 +33,14 @@ class MemoryStore implements RoutineRequestStore {
   }
 }
 
-function harness(reset: number | null = NOW + 2 * HOUR) {
+function harness(reset: number | null = NOW + 2 * HOUR, limitResetWarning?: (engine: string) => string | undefined) {
   const dir = mkdtempSync(join(tmpdir(), "omb-limit-requests-"));
   dirs.push(dir);
   const clock = new LimitResetClock({ accounts: () => [], now: () => NOW });
   if (reset !== null) clock.noteRefusal("claude", reset);
   const routines = new RoutineManager({
     file: join(dir, "routines.json"), now: () => NOW, botState: () => "ready", createTask: () => null, startTurn: async () => {},
+    limitResetWarning,
     limitResetAt: (engine) => clock.resetAt(engine),
   });
   const store = new MemoryStore();
@@ -94,6 +95,17 @@ describe("create_trigger when=limit_reset", () => {
 });
 
 describe("the request service", () => {
+  it("rejects an unsupported implicit or explicit engine before posting a card", async () => {
+    const { routines, store, service } = harness(null, engine => engine === "claude" ? "Choose a time" : undefined);
+    for (const engine of [undefined, "claude"]) {
+      await expect(service.submit({ botId: "scout", threadId: "thread-1", proposal: { action: "create", routine: {
+        name: "Finish", instructions: "Finish it.", schedule: { type: "limit_reset", engine },
+      } } })).rejects.toThrow("Choose a time");
+    }
+    expect(store.messagesFor("thread-1")).toEqual([]);
+    expect(routines.listRoutines()).toEqual([]);
+  });
+
   it("applies a limit-reset create on the bot's engine with the derived time, in words on its card", async () => {
     const { routines, store, service } = harness();
     const result = await service.submit({ botId: "scout", threadId: "thread-1", proposal: { action: "create", routine: {
@@ -132,8 +144,8 @@ describe("the request service", () => {
 });
 
 describe("the limit-reset routes", () => {
-  function routes(reset: number | null = NOW + 2 * HOUR) {
-    const h = harness(reset);
+  function routes(reset: number | null = NOW + 2 * HOUR, warning?: (engine: string) => string | undefined) {
+    const h = harness(reset, warning);
     const created = vi.fn();
     const handler = createLimitResetRoutes({
       clock: h.clock, now: () => NOW, routines: h.routines, requests: h.service, engineName: (engine) => engine === "claude" ? "Claude" : engine,
@@ -161,6 +173,16 @@ describe("the limit-reset routes", () => {
     expect(response).toMatchObject({ status: 200, body: { engines: expect.any(Array) } });
     expect(clock.blockedUntil("claude")).toBeNull();
     expect(await call("POST", "/api/limit-resets/release", {})).toMatchObject({ status: 400 });
+  });
+
+  it("does not report success when Continue finds a now unsupported reset", async () => {
+    let personal = false;
+    const { call, routines } = routes(null, () => personal ? "Choose a time" : undefined);
+    const resume = () => call("POST", "/api/limit-resets/continue", { botId: "scout", threadId: "thread-1" });
+    expect(await resume()).toMatchObject({ status: 201 });
+    personal = true;
+    expect(await resume()).toEqual({ status: 409, body: { error: "Choose a time" } });
+    expect(routines.listRoutines()).toHaveLength(1);
   });
 
   it("Continue creates a one-time limit-reset automation in that same conversation, told the turn hit the limit", async () => {
@@ -193,6 +215,28 @@ describe("the limit-reset routes", () => {
     expect(await call("POST", "/api/limit-resets/continue", { botId: "scout", threadId: " thread-1 " })).toMatchObject({ status: 400 });
     expect(await call("POST", "/api/limit-resets/continue", { botId: "scout ", threadId: "thread-1" })).toMatchObject({ status: 400 });
     expect(routines.listRoutines()).toHaveLength(0);
+  });
+
+  it("a pick-up after a teammate's limit waits on that teammate's engine; the conversation's own Continue reuses only one on its own engine", async () => {
+    const h = harness();
+    h.clock.noteRefusal("helper", NOW + HOUR);
+    const deps = {
+      clock: h.clock, now: () => NOW, routines: h.routines, requests: h.service, engineName: (engine: string) => engine === "claude" ? "Claude" : "Helper Claude",
+      threadTitle: (botId: string, threadId: string) => botId === "scout" && threadId === "thread-1" ? "Quarterly report" : null,
+      threadEngine: () => "claude",
+    };
+    const pick = await continueAfterReset(deps, "scout", "thread-1", undefined, { engine: "helper", who: "Builder" });
+    expect(pick).toMatchObject({ ok: true, status: 201, routine: {
+      name: "Pick up “Quarterly report”", sourceThreadId: "thread-1", prompt: pickUpInstructions("Quarterly report", "Builder", "Helper Claude"),
+      schedule: { type: "limit_reset", engine: "helper", repeat: "once" }, nextRunAt: NOW + HOUR + 60_000,
+    } });
+    const pickId = pick.ok ? pick.routine!.id : "";
+    expect(await continueAfterReset(deps, "scout", "thread-1", undefined, { engine: "helper", who: "Builder" })).toMatchObject({ status: 200, routine: { id: pickId } });
+    const own = await continueAfterReset(deps, "scout", "thread-1");
+    expect(own).toMatchObject({ status: 201, routine: { name: "Continue “Quarterly report”", schedule: { engine: "claude" } } });
+    expect(await continueAfterReset(deps, "scout", "thread-1", undefined, { engine: "claude", who: "Builder" }))
+      .toMatchObject({ status: 200, routine: { id: own.ok ? own.routine!.id : "" } });
+    expect(h.routines.listRoutines()).toHaveLength(2);
   });
 
   it("lists each engine's limit and moves one automation past the reset", async () => {

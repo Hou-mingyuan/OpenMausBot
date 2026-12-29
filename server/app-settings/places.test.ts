@@ -2,13 +2,31 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { SETTINGS_PLACES, type SettingsPlace } from "../../shared/settings-places.ts";
-import { findPlaces, placePath, placesList } from "./places.ts";
+import { advancedOnlyPlace, findPlaces, namePlacesFor, placePath, placesList } from "./places.ts";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const ARROW = " → ";
+
+describe("places on a team's Cloud with the simple layout", () => {
+  afterEach(() => namePlacesFor(() => false));
+
+  it("are named as that layout has them, for as long as it is on", () => {
+    let on = true;
+    namePlacesFor(() => on);
+    expect(placePath("language")).toBe("Settings → General → Language");
+    expect(placePath("about-you")).toBe("Settings → Your account → About you");
+    expect(findPlaces("connect gmail")[0]).toMatch(/^Apps \(the round button/);
+    expect(findPlaces("invite people")[0]).toMatch(/^the Team page/);
+    expect(placePath("thread-tabs")).toContain("shown in Advanced mode; the switch is at the end of Settings → General");
+    expect([advancedOnlyPlace("about-you"), advancedOnlyPlace("thread-tabs"), advancedOnlyPlace("language")]).toEqual([false, true, false]);
+    expect(placesList().split("\n")[0]).toBe("Settings opens from the menu under the person's name at the foot of the list (or Cmd+, on a Mac, Ctrl+, elsewhere).");
+    on = false;
+    expect(placePath("about-you")).toMatch(/^Settings → You and your bots/);
+  });
+});
 
 describe("places", () => {
   it("name a place by its path, with when only Advanced mode or one kind of place shows it", () => {
@@ -38,7 +56,7 @@ describe("places", () => {
 });
 
 /** Every path a place's own path starts with, after "Settings → ", longest first. */
-const REAL = [...new Set((SETTINGS_PLACES as readonly SettingsPlace[]).flatMap(({ path, simplePath }) => [path, simplePath ?? ""]).flatMap((path) => {
+const REAL = [...new Set((SETTINGS_PLACES as readonly SettingsPlace[]).flatMap(({ path, simplePath, teamPath }) => [path, simplePath ?? "", teamPath ?? ""]).flatMap((path) => {
   if (!path.startsWith(`Settings${ARROW}`)) return [];
   const parts = path.slice(`Settings${ARROW}`.length).replace(/ \(.*\)$/, "").split(ARROW);
   return parts.map((_, index) => parts.slice(0, index + 1).join(ARROW));
@@ -80,7 +98,7 @@ describe("menu paths in our own text", () => {
   it("tell a stale path from a real one", () => {
     expect(inventedPaths('"Add it in Settings → API keys."')).toEqual(["Settings → API keys.\""]);
     expect(inventedPaths('"Sign in again in Settings → AI to keep using it."')).toEqual([]);
-    expect(inventedPaths('"open Settings → Devices → Private network → Your other computers in MausBot"')).toEqual([]);
+    expect(inventedPaths('"open Settings → Devices → Private network → Let my other computers connect in MausBot"')).toEqual([]);
     expect(inventedPaths('"open Settings → AI → API keys"')).toEqual(["Settings → AI → API keys\""]);
     expect(inventedPaths('"in System Settings → Privacy & Security"')).toEqual([]);
     expect(inventedPaths("// Settings → Computers, a comment only")).toEqual([]);

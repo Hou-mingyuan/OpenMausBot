@@ -1,6 +1,7 @@
 // The relocation guard's scan is the only VPS call this route makes; the mocked scan stands in for SSH
 // and lets each test mutate the store mid-scan deterministically.
 import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -56,7 +57,7 @@ function fixture(extra: Partial<BotPatchRouteDeps> = {}) {
     activeVpsThreads,
     wireBot: (record: BotRecord) => record as unknown as WireBot,
     broadcast: () => {},
-    audienceChanged: () => {},
+    sharingChange: () => () => {},
     assertTeamComputerChangeIdle: () => {},
     routines: () => null,
     // A member's session may chat with this bot: the level that still can't move it or change what it may do.
@@ -88,6 +89,30 @@ function fixture(extra: Partial<BotPatchRouteDeps> = {}) {
   return { store, bot, activeVpsThreads, privateThreads, patch };
 }
 
+describe("PATCH app permissions", () => {
+  const key = "app-tool:GOOGLEDRIVE_DOWNLOAD_FILE";
+
+  it.each([{}, { soul: "New instructions" }])("does not restore a grant revoked during interruption (%j)", async (profile) => {
+    const { store, bot, patch } = fixture({
+      interruptAllDirectThreads: async () => { store.patchBot(bot.id, { alwaysAllow: [] }); },
+      routines: () => ({ activeBotRunForBot: () => null }),
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { computer: "local", alwaysAllow: [key] });
+    const result = await patch(bot.id, { ...profile, computer: "off", alwaysAllow: [key] });
+    expect(result.status).toBe(409);
+    expect(store.bot(bot.id)?.alwaysAllow).toEqual([]);
+  });
+
+  it("allows retention and removal but not adding the grant back", async () => {
+    const { store, bot, patch } = fixture();
+    store.patchBot(bot.id, { alwaysAllow: [key] });
+    expect((await patch(bot.id, { alwaysAllow: [key] })).status).toBe(200);
+    expect((await patch(bot.id, { alwaysAllow: [] })).status).toBe(200);
+    expect((await patch(bot.id, { alwaysAllow: [key] })).status).toBe(409);
+    expect(store.bot(bot.id)?.alwaysAllow).toEqual([]);
+  });
+});
+
 describe("PATCH /api/bots/:id memory model", () => {
   it("saves a model from the bot's OpenRouter connection and restores Automatic on null", async () => {
     const memoryModel = { instanceId: "router", model: "vendor/memory" };
@@ -98,11 +123,100 @@ describe("PATCH /api/bots/:id memory model", () => {
 
     expect((await patch(bot.id, { memoryModel: { ...memoryModel, instanceId: "other" } })).status).toBe(400);
     expect((await patch(bot.id, { memoryModel: { ...memoryModel, model: "vendor/unknown" } })).status).toBe(400);
-    expect((await patch(bot.id, { memoryModel }, { headers: { "x-openmausbot-companion": "1" } })).status).toBe(403);
-    expect(await patch(bot.id, { memoryModel })).toMatchObject({ status: 200, body: { bot: { modelSelection: chatModel, memoryModel } } });
+    expect((await patch(bot.id, { memoryModel: { ...memoryModel, model: "vendor/unknown" } }, { headers: { "x-openmausbot-companion": "1" } })).status).toBe(400);
+    expect(await patch(bot.id, { memoryModel }, { headers: { "x-openmausbot-companion": "1" } })).toMatchObject({ status: 200, body: { bot: { modelSelection: chatModel, memoryModel } } });
     expect(new Store(() => sonnet).bot(bot.id)?.memoryModel).toEqual(memoryModel);
     expect((await patch(bot.id, { memoryModel: null })).status).toBe(200);
     expect(new Store(() => sonnet).bot(bot.id)?.memoryModel).toBeUndefined();
+  });
+});
+
+describe("PATCH /api/bots/:id image model", () => {
+  const chosen = (raw: unknown): { ok: true; selection: ModelSelection } => {
+    const row = raw as ModelSelection;
+    return { ok: true, selection: { instanceId: row.instanceId, model: row.model } };
+  };
+
+  it("saves an image-capable model and clears it with null", async () => {
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const codex = { instanceId: "codex", driverKind: "codex", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const { store, bot, patch } = fixture({
+      registry: { get: (id: string) => id === "claude" ? claude : id === "codex" ? codex : null },
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+
+    const saved = await patch(bot.id, { imageModelSelection: { instanceId: "codex", model: "gpt-6" } });
+    expect(saved.status).toBe(200);
+    expect(store.bot(bot.id)?.imageModelSelection).toEqual({ instanceId: "codex", model: "gpt-6" });
+
+    expect((await patch(bot.id, { imageModelSelection: null })).status).toBe(200);
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
+  });
+
+  it("rejects a text-only model on an engine that accepts images", async () => {
+    const instance = {
+      driverKind: "openai-compat", adapter: { capabilities: { images: true, nativeImageInput: true } },
+      models: { options: [{ id: "text", local: { vision: false } }, { id: "other" }] },
+    };
+    const { bot, patch, store } = fixture({
+      registry: { get: () => instance }, checkedModelSelection: chosen, supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+    expect(await patch(bot.id, { imageModelSelection: { instanceId: "local", model: "text" } }))
+      .toEqual({ status: 400, body: { error: "This AI cannot receive images." } });
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
+  });
+
+  it("refuses an engine that never receives images", async () => {
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const textOnly = { instanceId: "text", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true } } } as unknown as ProviderInstance;
+    const { store, bot, patch } = fixture({
+      registry: { get: (id: string) => id === "claude" ? claude : id === "text" ? textOnly : null },
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+
+    expect(await patch(bot.id, { imageModelSelection: { instanceId: "text", model: "claude-sonnet-5" } }))
+      .toEqual({ status: 400, body: { error: "This AI cannot receive images." } });
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
+  });
+
+  it("reuses the backup compatibility rule for workspace and tools", async () => {
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true, composioMcp: true } } } as unknown as ProviderInstance;
+    const openai = { instanceId: "openai", driverKind: "openai-compat", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const { bot, patch } = fixture({
+      registry: { get: (id: string) => id === "claude" ? claude : id === "openai" ? openai : null },
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+
+    expect(await patch(bot.id, { imageModelSelection: { instanceId: "openai", model: "gpt-5" } }))
+      .toEqual({ status: 400, body: { error: "This backup can't continue work in the same project folder (chat-only model)." } });
+  });
+
+  it("refuses an image engine that cannot hold the bot's approval level", async () => {
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const codex = { instanceId: "codex", driverKind: "codex", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const { bot, patch } = fixture({
+      registry: { get: (id: string) => id === "claude" ? claude : id === "codex" ? codex : null },
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => false,
+    } as unknown as Partial<BotPatchRouteDeps>);
+
+    expect(await patch(bot.id, { imageModelSelection: { instanceId: "codex", model: "gpt-6" } }))
+      .toEqual({ status: 400, body: { error: "This image AI does not support this bot's approval level." } });
+  });
+
+  it("stores nothing when the image model is the main one", async () => {
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: { images: true, nativeImageInput: true } } } as unknown as ProviderInstance;
+    const { store, bot, patch } = fixture({
+      registry: { get: () => claude },
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+
+    expect((await patch(bot.id, { imageModelSelection: { instanceId: "claude", model: "claude-sonnet-5" } })).status).toBe(200);
+    expect(store.bot(bot.id)?.imageModelSelection).toBeUndefined();
   });
 });
 
@@ -164,19 +278,19 @@ describe("PATCH /api/bots/:id vpsAlias relocation guard", () => {
     expect(moved.body.notice).toContain(`docker -H ssh://production-vps rm -f ${vps.vpsContainerName(bot.id)}`);
   });
 
-  it("never lets a member's session or a paired phone choose a bot's server", async () => {
+  it("never lets a member's session choose a bot's server; the owner's paired phone may", async () => {
     const { store, bot, patch } = fixture();
     const member = { kind: "session", via: "bearer", scopes: ["client"], session: { id: "s", label: "Laptop", scopes: ["client"] } } as unknown as RequestAuth;
 
     const fromMember = await patch(bot.id, { vpsAlias: "gamma-vps" }, { auth: member });
-    const fromPhone = await patch(bot.id, { vpsAlias: "gamma-vps" }, { headers: { "x-openmausbot-companion": "1" } });
 
     expect(fromMember.status).toBe(403);
     expect(fromMember.body.error).toMatch(/not "vpsAlias"/);
-    expect(fromPhone.status).toBe(403);
-    expect(fromPhone.body.error).toMatch(/not "vpsAlias"/);
     expect(scan).not.toHaveBeenCalled();
     expect(store.bot(bot.id)?.vpsAlias).toBeUndefined();
+
+    const fromPhone = await patch(bot.id, { vpsAlias: "gamma-vps" }, { headers: { "x-openmausbot-companion": "1" } });
+    expect(fromPhone.body.error ?? "").not.toMatch(/^Set on the computer: /);
   });
 
   it("still refuses the move while the bot's computer lives on the old server", async () => {
@@ -436,7 +550,7 @@ describe("PATCH /api/bots/:id phoneApps", () => {
 
   it("rejects an unknown capability or grant", async () => {
     const { store, bot, patch } = fixture();
-    const error = "phoneApps must be { <calendar|reminders|contacts|location|home|messages>: read | write } or null";
+    const error = "phoneApps must be { <calendar|reminders|contacts|location|home|messages|alarms|shortcuts|notifications>: read | write } or null";
 
     const unknownApp = await patch(bot.id, { phoneApps: { camera: "read" } });
     const unknownGrant = await patch(bot.id, { phoneApps: { calendar: "admin" } });
@@ -497,15 +611,15 @@ describe("PATCH /api/bots/:id phoneApps", () => {
     expect(store.bot(bot.id)?.mainThreadChoice).toBeUndefined();
   });
 
-  it("refuses a client session and a paired device", async () => {
+  it("refuses a client session; the owner's paired phone may", async () => {
     const { store, bot, patch } = fixture();
 
     const client = await patch(bot.id, { phoneApps: { calendar: "write" } }, { auth: { kind: "session", via: "bearer", scopes: ["client"], session: { id: "s-member", email: "member@example.com", label: "Front desk" } } as unknown as RequestAuth });
     const paired = await patch(bot.id, { phoneApps: { calendar: "write" } }, { headers: { "x-openmausbot-companion": "1" } });
 
     expect(client.status).toBe(403);
-    expect(paired.status).toBe(403);
-    expect(store.bot(bot.id)?.phoneApps).toBeUndefined();
+    expect(paired.status).toBe(200);
+    expect(store.bot(bot.id)?.phoneApps).toEqual({ calendar: "write" });
   });
 });
 
@@ -533,6 +647,21 @@ describe("PATCH /api/bots/:id while the bot works", () => {
 
     expect(widened.status).toBe(409);
     expect(store.bot(bot.id)?.mcpServers).toEqual(["notes"]);
+  });
+});
+
+describe("PATCH /api/bots/:id MCP servers", () => {
+  const owner = { headers: { origin: "http://localhost:5173" } };
+  const names = (count: number) => Array.from({ length: count }, (_, i) => `server${i}`);
+
+  it("saves more than 20 servers, up to as many as the install holds", async () => {
+    const { store, bot, patch } = fixture();
+
+    expect((await patch(bot.id, { mcpServers: names(30) }, owner)).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpServers).toHaveLength(30);
+    expect((await patch(bot.id, { mcpServers: names(100) }, owner)).status).toBe(200);
+    expect(await patch(bot.id, { mcpServers: names(101) }, owner)).toEqual({ status: 400, body: { error: "Select at most 100 MCP servers." } });
+    expect(store.bot(bot.id)?.mcpServers).toHaveLength(100);
   });
 });
 
@@ -628,13 +757,18 @@ describe("PATCH /api/bots/:id mainThreadChoice", () => {
     expect(store.bot(bot.id)?.mainThreadChoice).toBeUndefined();
   });
 
-  it("refuses a client session and a paired device", async () => {
+  it("refuses a client session and a member's paired device; the owner's paired phone sets it", async () => {
     const { store, bot, patch } = fixture();
-    const client = await patch(bot.id, { mainThreadChoice: bot.threadId }, { auth: { kind: "session", via: "bearer", scopes: ["client"], session: { id: "s-member", email: "member@example.com", label: "Front desk" } } as unknown as RequestAuth });
-    const paired = await patch(bot.id, { mainThreadChoice: bot.threadId }, { headers: { "x-openmausbot-companion": "1" } });
+    const member = { kind: "session", via: "bearer", scopes: ["client"], session: { id: "s-member", email: "member@example.com", label: "Front desk" } } as unknown as RequestAuth;
+    const client = await patch(bot.id, { mainThreadChoice: bot.threadId }, { auth: member });
+    const memberPhone = await patch(bot.id, { mainThreadChoice: bot.threadId }, { auth: member, headers: { "x-openmausbot-companion": "1" } });
     expect(client.status).toBe(403);
-    expect(paired.status).toBe(403);
+    expect(memberPhone.status).toBe(403);
     expect(store.bot(bot.id)?.mainThreadChoice).toBeUndefined();
+
+    const ownerPhone = await patch(bot.id, { mainThreadChoice: bot.threadId }, { headers: { "x-openmausbot-companion": "1" } });
+    expect(ownerPhone.status).toBe(200);
+    expect(store.bot(bot.id)?.mainThreadChoice).toBe(bot.threadId);
   });
 });
 
@@ -645,7 +779,7 @@ describe("PATCH /api/bots/:id unread", () => {
     store.appendMessage(bot.threadId, { role: "user", kind: "text", text: "Thanks.", at: 1 });
     store.insertMessageAfter(bot.threadId, first.id, { role: "bot", kind: "text", text: "A late note under the first answer." });
     expect((await patch(bot.id, { unread: true })).status).toBe(200);
-    const held = () => stillHeldUnread(store.activePath(bot.threadId), store.taskByThread(bot.id, bot.threadId)?.heldUnread, store.messagesFor(bot.threadId));
+    const held = () => stillHeldUnread(store.branchEnd(bot.threadId), store.taskByThread(bot.id, bot.threadId)?.heldUnread);
     expect(held(), "the inserted reply was there when the person marked").toBe(true);
     store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "A new answer.", at: 0 });
     expect(store.taskByThread(bot.id, bot.threadId)?.heldUnread, "a reply written after it ends it, whatever its clock").toBeUndefined();
@@ -714,10 +848,26 @@ describe("PATCH /api/bots/:id fallback", () => {
     const { store, bot, patch } = fixture({ registry: { get: (id: string) => id === "claude" ? claude : id === "openai" ? openai : null } } as unknown as Partial<BotPatchRouteDeps>);
 
     const refused = await patch(bot.id, { fallback: [{ instanceId: "openai", model: "gpt-5" }] });
-    expect(refused).toEqual({ status: 400, body: { error: "The backup cannot use the same workspace." } });
+    expect(refused).toEqual({ status: 400, body: { error: "This backup can't continue work in the same project folder (chat-only model)." } });
     expect(store.bot(bot.id)?.fallback).toBeUndefined();
 
     expect((await patch(bot.id, { fallback: [{ instanceId: "claude", model: "claude-haiku-5" }] })).status).toBe(200);
+  });
+
+  it("names the chat-only primary when refusing a workspace-capable backup", async () => {
+    const openai = { instanceId: "openai", driverKind: "openai-compat", enabled: true, adapter: { capabilities: {} } } as unknown as ProviderInstance;
+    const claude = { instanceId: "claude", driverKind: "claudeAgent", enabled: true, adapter: { capabilities: {} } } as unknown as ProviderInstance;
+    const { store, bot, patch } = fixture({
+      registry: { get: (id: string) => id === "openai" ? openai : id === "claude" ? claude : null },
+      checkedModelSelection: (selection: { instanceId: string; model: string }) => ({ ok: true as const, selection }),
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { modelSelection: { instanceId: "openai", model: "gpt-5" } });
+
+    const refused = await patch(bot.id, { fallback: [{ instanceId: "claude", model: "claude-haiku-5" }] });
+    expect(refused).toEqual({
+      status: 400,
+      body: { error: "This AI can't keep a project folder (chat-only model), so a backup that works in files can't take over." },
+    });
   });
 
   it("refuses a new backup that drops a tool the primary uses", async () => {
@@ -726,7 +876,7 @@ describe("PATCH /api/bots/:id fallback", () => {
     const { bot, patch } = fixture({ registry: { get: (id: string) => id === "claude" ? claude : id === "other-claude" ? bare : null } } as unknown as Partial<BotPatchRouteDeps>);
 
     const refused = await patch(bot.id, { fallback: [{ instanceId: "other-claude", model: "claude-haiku-5" }] });
-    expect(refused).toEqual({ status: 400, body: { error: "The backup does not support all of this AI's tools and attachments." } });
+    expect(refused).toEqual({ status: 400, body: { error: "This backup can't continue work: it lacks this AI's tools or attachments." } });
   });
 
   it("keeps an already-saved incompatible backup editable", async () => {
@@ -738,5 +888,298 @@ describe("PATCH /api/bots/:id fallback", () => {
     const saved = await patch(bot.id, { fallback: [{ instanceId: "openai", model: "gpt-5" }, { instanceId: "claude", model: "claude-haiku-5" }] });
     expect(saved.status).toBe(200);
     expect(store.bot(bot.id)?.fallback).toEqual([{ instanceId: "openai", model: "gpt-5" }, { instanceId: "claude", model: "claude-haiku-5" }]);
+  });
+});
+
+describe("PATCH /api/bots/:id selected-only servers", () => {
+  const withServers = (extra: Partial<BotPatchRouteDeps> = {}) => {
+    const world = fixture({ cfg: { mcpServers: { notes: { command: "npx", enabled: true }, vinted: { command: "npx", enabled: true, optIn: true } } } as unknown as AppConfig, ...extra });
+    return world;
+  };
+
+  it("saves the grants of a bot on every server, and a null clears them", async () => {
+    const { store, bot, patch } = withServers();
+    expect((await patch(bot.id, { mcpOptIns: ["vinted"] })).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpOptIns).toEqual(["vinted"]);
+    expect(store.bot(bot.id)?.mcpServers).toBeUndefined();
+    expect((await patch(bot.id, { mcpOptIns: null })).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpOptIns).toBeUndefined();
+  });
+
+  it("refuses what is not a list of server names", async () => {
+    const { bot, patch } = withServers();
+    expect((await patch(bot.id, { mcpOptIns: "vinted" })).status).toBe(400);
+    expect((await patch(bot.id, { mcpOptIns: ["Not A Name!"] })).status).toBe(400);
+    expect((await patch(bot.id, { mcpOptIns: Array.from({ length: 101 }, (_, index) => `s${index}`) })).status).toBe(400);
+  });
+
+  it("drops the grants when the bot gets a list of its own, and keeps them when it goes back to every server", async () => {
+    const { store, bot, patch } = withServers();
+    store.patchBot(bot.id, { mcpOptIns: ["vinted"] });
+    expect((await patch(bot.id, { mcpServers: ["notes"] })).status).toBe(200);
+    expect(store.bot(bot.id)).toMatchObject({ mcpServers: ["notes"] });
+    expect(store.bot(bot.id)?.mcpOptIns).toBeUndefined();
+    expect((await patch(bot.id, { mcpServers: null, mcpOptIns: ["vinted"] })).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpOptIns).toEqual(["vinted"]);
+    expect((await patch(bot.id, { mcpServers: null })).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpOptIns).toEqual(["vinted"]);
+  });
+
+  it("treats a grant, or a list that names a selected-only server, as widening for a local script while a bot works", async () => {
+    const { store, bot, patch } = withServers();
+    store.patchBot(bot.id, { busy: true });
+    expect((await patch(bot.id, { mcpOptIns: ["vinted"] })).status).toBe(409);
+    expect((await patch(bot.id, { mcpServers: ["vinted"] })).status, "a list naming a selected-only server").toBe(409);
+    expect(store.bot(bot.id)?.mcpOptIns).toBeUndefined();
+    expect((await patch(bot.id, { mcpServers: ["notes"] })).status, "narrowing from every server").toBe(200);
+    store.patchBot(bot.id, { mcpServers: undefined, mcpOptIns: ["vinted"] });
+    expect((await patch(bot.id, { mcpOptIns: null })).status, "narrowing").toBe(200);
+    expect((await patch(bot.id, { mcpOptIns: ["vinted"] }, { headers: { origin: "http://localhost:5173" } })).status, "the owner's own page").toBe(200);
+  });
+
+  it("lets a Team Cloud editor change grants as they may change a list, and no one below that", async () => {
+    const member = { kind: "session", scopes: ["client"], session: { id: "s", email: "m@example.test" } } as unknown as RequestAuth;
+    const sessions = { isLive: () => true } as unknown as BotPatchRouteDeps["sessions"];
+    const editor = withServers({ levelOf: () => "edit", sessions });
+    expect((await editor.patch(editor.bot.id, { mcpOptIns: ["vinted"] }, { auth: member })).status).toBe(200);
+    const chatter = withServers({ levelOf: () => "chat", sessions });
+    expect((await chatter.patch(chatter.bot.id, { mcpOptIns: ["vinted"] }, { auth: member })).status).toBe(403);
+  });
+});
+
+describe("PATCH /api/bots/:id picker actions, worked out against what is saved now", () => {
+  const servers = () => ({ notes: { command: "npx", enabled: true }, docs: { command: "npx", enabled: true }, vinted: { command: "npx", enabled: true, optIn: true }, mail: { command: "npx", enabled: false, optIn: true } });
+  const world = (extra: Partial<BotPatchRouteDeps> = {}) => fixture({ cfg: { mcpServers: servers() } as unknown as AppConfig, ...extra });
+
+  it("ticks a selected-only server as a grant and leaves the bot on every server, whatever page the tick came from", async () => {
+    const { store, bot, patch } = world();
+    expect((await patch(bot.id, { mcpSwitch: { name: "vinted", on: true } })).status).toBe(200);
+    expect(store.bot(bot.id)).toMatchObject({ mcpOptIns: ["vinted"] });
+    expect(store.bot(bot.id)!.mcpServers).toBeUndefined();
+    expect((await patch(bot.id, { mcpSwitch: { name: "vinted", on: true } })).status, "a retry or a stale page asking for the state it already has").toBe(200);
+    expect(store.bot(bot.id)).toMatchObject({ mcpOptIns: ["vinted"] });
+  });
+
+  it("does not hand a server it was just made selected-only to a bot that a stale page converted to a list", async () => {
+    const { store, bot, patch } = world();
+    expect((await patch(bot.id, { mcpSwitch: { name: "docs", on: false } })).status).toBe(200);
+    expect(store.bot(bot.id)!.mcpServers).toEqual(["notes"]);
+    expect(store.bot(bot.id)!.mcpServers).not.toContain("vinted");
+    expect((await patch(bot.id, { mcpSwitch: { name: "mail", on: true } })).status).toBe(200);
+    expect(store.bot(bot.id)!.mcpServers).toEqual(["notes", "mail"]);
+  });
+
+  it("keeps the grant of a switched-off selected-only server when unticking another one turns the bot into a list", async () => {
+    const { store, bot, patch } = world();
+    store.patchBot(bot.id, { mcpOptIns: ["mail"] });
+    expect((await patch(bot.id, { mcpSwitch: { name: "notes", on: false } })).status).toBe(200);
+    expect(store.bot(bot.id)).toMatchObject({ mcpServers: ["docs", "mail"] });
+    expect(store.bot(bot.id)!.mcpOptIns).toBeUndefined();
+  });
+
+  it("goes back to every enabled server keeping its selected-only ones, and refuses a body that mixes the two ways", async () => {
+    const { store, bot, patch } = world();
+    store.patchBot(bot.id, { mcpServers: ["notes", "vinted"] });
+    expect((await patch(bot.id, { mcpSwitch: { all: true } })).status).toBe(200);
+    expect(store.bot(bot.id)!.mcpServers).toBeUndefined();
+    expect(store.bot(bot.id)!.mcpOptIns).toEqual(["vinted"]);
+    expect((await patch(bot.id, { mcpSwitch: { all: true }, mcpServers: [] })).status).toBe(400);
+    expect((await patch(bot.id, { mcpSwitch: { name: "x" } })).status).toBe(400);
+  });
+
+  it("refuses a phone's first list that an older read of the servers put a selected-only one on", async () => {
+    const { store, bot, patch } = world();
+    const phone = { headers: { "x-openmausbot-companion": "1" } };
+    expect(await patch(bot.id, { mcpServers: ["notes", "vinted"] }, phone), "docs switched off, vinted slipped in").toMatchObject({ status: 409, body: { error: expect.stringContaining("server choices changed") } });
+    expect(store.bot(bot.id)!.mcpServers).toBeUndefined();
+    expect((await patch(bot.id, { mcpServers: ["notes"] }, phone)).status, "docs switched off").toBe(200);
+    store.patchBot(bot.id, { mcpServers: undefined });
+    expect((await patch(bot.id, { mcpServers: ["notes", "docs", "vinted"] }, phone)).status, "vinted switched on").toBe(200);
+    expect((await patch(bot.id, { mcpServers: ["vinted", "mail"] }, phone)).status, "a bot with a list of its own").toBe(200);
+  });
+
+  it("is an editor's to send and not a chatter's", async () => {
+    const member = { kind: "session", scopes: ["client"], session: { id: "s", email: "m@example.test" } } as unknown as RequestAuth;
+    const sessions = { isLive: () => true } as unknown as BotPatchRouteDeps["sessions"];
+    const editor = world({ levelOf: () => "edit", sessions });
+    expect((await editor.patch(editor.bot.id, { mcpSwitch: { name: "vinted", on: true } }, { auth: member })).status).toBe(200);
+    const chatter = world({ levelOf: () => "chat", sessions });
+    expect((await chatter.patch(chatter.bot.id, { mcpSwitch: { name: "vinted", on: true } }, { auth: member })).status).toBe(403);
+  });
+});
+
+describe("PATCH /api/bots/:id This computer vs AI that needs Full access", () => {
+  const claude = {
+    instanceId: "claude", driverKind: "claudeAgent", enabled: true,
+    adapter: { capabilities: { localComputerMcp: true } },
+  } as unknown as ProviderInstance;
+  const grok = {
+    instanceId: "grok-build", driverKind: "grok-build", enabled: true,
+    adapter: { capabilities: { localComputerMcp: "full-access" } },
+  } as unknown as ProviderInstance;
+  const engines = { get: (id: string) => id === "claude" ? claude : id === "grok-build" ? grok : null };
+  const chosen = (raw: unknown): { ok: true; selection: ModelSelection } => {
+    const row = raw as ModelSelection;
+    return { ok: true, selection: { instanceId: row.instanceId, model: row.model } };
+  };
+
+  it("clears a sticky This computer when switching to Grok Build under Ask", async () => {
+    const { store, bot, patch } = fixture({
+      registry: engines,
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { computer: "local", approvalMode: "ask", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } });
+
+    const result = await patch(bot.id, { modelSelection: { instanceId: "grok-build", model: "grok-code" } });
+    expect(result.status).toBe(200);
+    expect(store.bot(bot.id)?.computer).toBeUndefined();
+    expect(store.bot(bot.id)?.modelSelection).toEqual({ instanceId: "grok-build", model: "grok-code" });
+  });
+
+  it("keeps This computer when Grok Build is on Full access", async () => {
+    const { store, bot, patch } = fixture({
+      registry: engines,
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { computer: "local", approvalMode: "full", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } });
+
+    const result = await patch(bot.id, { modelSelection: { instanceId: "grok-build", model: "grok-code" } });
+    expect(result.status).toBe(200);
+    expect(store.bot(bot.id)?.computer).toBe("local");
+  });
+
+  it("clears This computer when leaving Full access on a Full-access-only AI", async () => {
+    const { store, bot, patch } = fixture({
+      registry: engines,
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { computer: "local", approvalMode: "full", modelSelection: { instanceId: "grok-build", model: "grok-code" } });
+
+    const result = await patch(bot.id, { approvalMode: "ask" });
+    expect(result.status).toBe(200);
+    expect(store.bot(bot.id)?.computer).toBeUndefined();
+    expect(store.bot(bot.id)?.approvalMode).toBe("ask");
+  });
+
+  it("refuses an explicit This computer pick for Grok Build under Ask", async () => {
+    const { store, bot, patch } = fixture({
+      registry: engines,
+      checkedModelSelection: chosen,
+      supportsApprovalMode: () => true,
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { approvalMode: "ask", modelSelection: { instanceId: "grok-build", model: "grok-code" } });
+
+    const result = await patch(bot.id, { computer: "local" });
+    expect(result.status).toBe(400);
+    expect(result.body).toMatchObject({ error: expect.stringMatching(/can't use this computer/i) });
+    expect(store.bot(bot.id)?.computer).toBeUndefined();
+  });
+});
+
+describe("PATCH /api/bots/:id from the owner's paired phone", () => {
+  const phone = { headers: { "x-openmausbot-companion": "1" } };
+  const engine = (instanceId: string) => ({ instanceId, driverKind: "claudeAgent", enabled: true, adapter: { capabilities: {} } }) as unknown as ProviderInstance;
+  const setup = (extra: Partial<BotPatchRouteDeps> = {}) => fixture({ registry: { get: engine }, supportsApprovalMode: () => true, ...extra } as unknown as Partial<BotPatchRouteDeps>);
+
+  it("changes what the phone's bot settings offer, as on the owner's Cloud", async () => {
+    const { store, bot, patch } = setup();
+
+    expect((await patch(bot.id, { approvalMode: "full" }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.approvalMode).toBe("full");
+    expect((await patch(bot.id, { fallback: [{ instanceId: "claude.work", model: "claude-opus-5" }] }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.fallback).toEqual([{ instanceId: "claude.work", model: "claude-opus-5" }]);
+    expect((await patch(bot.id, { mcpServers: ["warehouse"] }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.mcpServers).toEqual(["warehouse"]);
+    expect((await patch(bot.id, { hidden: true }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.hidden).toBe(true);
+  });
+
+  it("changes what the bot may use, where it works, who sees it and how it runs, as the desktop does", async () => {
+    const closeForBot = vi.fn();
+    const refresh = vi.fn();
+    const { store, bot, patch } = setup({ browserLive: { closeForBot }, cacheKeepWarm: { refresh } } as unknown as Partial<BotPatchRouteDeps>);
+    const checker = store.createBot({ name: "Checker" });
+    const folder = tmpdir();
+
+    const saved = await patch(bot.id, {
+      cwd: folder, computer: "browser", browser: true, recordBrowserSteps: true, xResearch: true, cloudBackend: "vps",
+      composio: true, connectorScopes: { apps: { gmail: "read" } },
+      visibility: "admins", checkWork: { checker: checker.id }, cacheKeepWarm: true, maxThreads: 2,
+    }, phone);
+
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect(store.bot(bot.id)).toMatchObject({
+      cwd: folder, computer: "browser", browser: true, recordBrowserSteps: true, xResearch: true, cloudBackend: "vps",
+      composio: true, connectorScopes: { apps: { gmail: "read" } },
+      visibility: "admins", checkWork: { checker: checker.id }, cacheKeepWarm: true, maxThreads: 2,
+    });
+    expect(closeForBot).toHaveBeenCalledWith(bot.id);
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it("still checks each of those fields as it does for the desktop", async () => {
+    const { store, bot, patch } = setup();
+    store.patchBot(bot.id, { busy: true });
+
+    expect((await patch(bot.id, { cwd: "/no/such/folder/here" }, phone)).status).toBe(400);
+    expect((await patch(bot.id, { maxThreads: 999 }, phone)).status).toBe(400);
+    expect((await patch(bot.id, { checkWork: { checker: bot.id } }, phone)).status).toBe(400);
+    expect((await patch(bot.id, { cloudBackend: "vps" }, phone)).status).toBe(409);
+    expect((await patch(bot.id, { browser: false }, phone)).status).toBe(409);
+    const after = store.bot(bot.id)!;
+    expect([after.cwd, after.maxThreads, after.cloudBackend, after.browser, after.checkWork]).toEqual([undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it("moves a bot off This computer, never onto it", async () => {
+    const { store, bot, patch } = setup({
+      interruptAllDirectThreads: async () => {},
+      routines: () => ({ activeBotRunForBot: () => null }),
+    } as unknown as Partial<BotPatchRouteDeps>);
+    store.patchBot(bot.id, { computer: "local" });
+
+    expect((await patch(bot.id, { computer: "cloud" }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.computer).toBe("cloud");
+    expect((await patch(bot.id, { computer: null }, phone)).status).toBe(403);
+    expect((await patch(bot.id, { cloudBackend: ["vps"] }, phone)).status).toBe(403);
+    const refused = await patch(bot.id, { computer: "local" }, phone);
+    expect(refused).toMatchObject({ status: 403, body: { error: "Set on the computer: a bot's \"computer\"." } });
+    expect(store.bot(bot.id)?.computer).toBe("cloud");
+  });
+
+  it("still needs the Auto warning confirmed for This computer, and still leaves Custom to the desktop", async () => {
+    const { store, bot, patch } = setup();
+    store.patchBot(bot.id, { computer: "local", approvalMode: "ask" });
+
+    expect((await patch(bot.id, { approvalMode: "auto" }, phone)).status).toBe(400);
+    expect((await patch(bot.id, { approvalMode: "auto", acknowledgeLocalAuto: true }, phone)).status).toBe(200);
+    expect(store.bot(bot.id)?.approvalMode).toBe("auto");
+    expect((await patch(bot.id, { approvalMode: "custom" }, phone)).status).toBe(403);
+  });
+
+  it.each<Record<string, unknown>>([
+    { computer: "local" },
+    { toolScope: "all" },
+    { reportsTo: "bot_other" },
+    { chiefOfStaff: "yes" },
+    { alwaysAllow: ["Bash(rm -rf /)"] },
+    { approvalMode: "full", computer: "local" },
+    { localVm: { keepDesktopRunning: true } },
+  ])("keeps This computer, its tool scope and chain of command on the host: %j", async (body) => {
+    const { store, bot, patch } = setup();
+    const refused = await patch(bot.id, body, phone);
+    expect(refused.status).toBe(403);
+    expect(refused.body.error).toMatch(/^Set on the computer: a bot's ".+"\.$/);
+    expect(store.bot(bot.id)?.approvalMode).not.toBe("full");
+  });
+
+  it("does not widen a member's session that comes through a companion", async () => {
+    const { store, bot, patch } = setup();
+    const member = { kind: "session", via: "bearer", scopes: ["client"], session: { id: "s", label: "Phone", scopes: ["client"] } } as unknown as RequestAuth;
+
+    expect((await patch(bot.id, { approvalMode: "full" }, { ...phone, auth: member })).status).toBe(403);
+    expect(store.bot(bot.id)?.approvalMode).not.toBe("full");
   });
 });

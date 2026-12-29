@@ -10,6 +10,8 @@ export interface CatalogProfile {
   skillBurger?: boolean;
   sharedComputers: boolean;
   voiceNotes: boolean;
+  /** A voice can speak here (the bot's, the app's, or this computer's own default): generate_speech is mounted. Absent means off. */
+  speech?: boolean;
   /** A treg key or a Cloud plan's research credential is held and this bot's research switch is on: x_search is mounted.
    * Absent means off. */
   xResearch?: boolean;
@@ -38,11 +40,22 @@ export interface CatalogProfile {
   localVm?: boolean;
   /** A room's thread: the wait tools are not mounted, since a room holds no wait. */
   room?: boolean;
+  /** A room thread a meeting was held in: meeting_work is mounted. */
+  roomMeeting?: boolean;
   imageGeneration?: boolean;
+  /** A video provider's key is saved: generate_video is mounted. Absent means off. */
+  videoGeneration?: boolean;
+  /** Hindsight is on with a working key for this conversation, and the bot's memory is on: hindsight_recall, hindsight_reflect and
+   * hindsight_retain are mounted. Absent means off. */
+  hindsight?: boolean;
+  /** The owner has a phone bots may ring, Live calls are set up, not a Team Cloud and not a room: call_phone is mounted. */
+  callPhone?: boolean;
   /** A cloud computer can be had here (Boat): the meeting tools and reset_cloud_computer are mounted. */
   meetings?: boolean;
   /** The plan's included app hosting reaches this server: publish_app is mounted. */
   appHosting?: boolean;
+  /** features.inlinePages: show_html carries the reply layout guide and its check. Absent means off. */
+  inlinePages?: boolean;
   /** The tool groups this bot's person turned off: none of their tools is mounted. */
   toolsOff?: readonly ToolGroup[];
 }
@@ -54,6 +67,7 @@ export function catalogProfileFromEnv(env: NodeJS.ProcessEnv): CatalogProfile {
     skillBurger: env.OMB_SKILL_BURGER !== "0",
     sharedComputers: env.OMB_SHARED_COMPUTERS_ENABLED === "1",
     voiceNotes: env.OMB_VOICE_NOTES === "1",
+    speech: env.OMB_SPEECH === "1",
     xResearch: env.OMB_X_RESEARCH === "1",
     research: env.OMB_RESEARCH === "1",
     cloudHome: env.OMB_CLOUD_HOME === "1",
@@ -67,9 +81,14 @@ export function catalogProfileFromEnv(env: NodeJS.ProcessEnv): CatalogProfile {
     computerSelection: env.OMB_COMPUTER_SELECTION === "1",
     localVm: env.OMB_LOCAL_VM !== "0",
     room: env.OMB_ROOM === "1",
+    roomMeeting: env.OMB_ROOM_MEETING === "1",
     imageGeneration: env.OMB_IMAGE_GENERATION === "1",
+    videoGeneration: env.OMB_VIDEO_GENERATION === "1",
+    hindsight: env.OMB_HINDSIGHT === "1",
+    callPhone: env.OMB_CALL_PHONE === "1",
     meetings: env.OMB_MEETINGS === "1",
     appHosting: env.OMB_APP_HOSTING === "1",
+    inlinePages: env.OMB_INLINE_PAGES === "1",
     toolsOff: toolsOffFromEnv(env.OMB_TOOLS_OFF),
   };
 }

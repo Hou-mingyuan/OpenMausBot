@@ -2,7 +2,9 @@
 // the preference's setter, and every setter reports the current values back so a bot can read them. Some live behind the
 // desktop app's bridge; where that bridge is absent they read as undefined, which the server takes as "not here".
 import { WINDOW_PREFS, type WindowPrefFrame, type WindowPrefId, type WindowPrefValue } from "../../shared/app-settings";
-import { analyticsEnabled, setAnalyticsEnabled } from "./analytics";
+import { asAdmin } from "./admin-scope";
+import { usageDataOn } from "./usage-data";
+import { saveUsageData } from "./privacy-switches";
 import { applyChatWidth, readChatWidth } from "./chat-width";
 import { readComposerOrder, readUsageIndicator, setComposerOrder, setUsageIndicator } from "./composer-layout";
 import { companionBridge, pageIsThisComputer } from "./companion-bridge";
@@ -84,7 +86,8 @@ const PREFS: { [I in WindowPrefId]: Pref<I> } = {
     write: async (on) => { if (!on) return setFinishedNotifications(false); if ((await requestNotificationPermission()) === "granted") setFinishedNotifications(true); },
   },
   "general.notificationFeed": { read: () => notificationFeedEnabled(), write: (on) => setNotificationFeed(on) },
-  "general.analytics": { read: () => analyticsEnabled(), write: (on) => setAnalyticsEnabled(on) },
+  // The server keeps it too, where this person may change its settings; elsewhere only this page's choice changes.
+  "general.analytics": { read: () => usageDataOn(), write: async (on) => { await saveUsageData(on, true).catch(() => null); } },
   "general.openAtLogin": { read: async () => { const state = await ogb()?.openAtLogin?.state(); return state?.available ? state.on : undefined; }, write: (on) => ogb()?.openAtLogin?.set(on) },
   "general.talkShortcut": {
     read: async () => { const state = await ogb()?.talkShortcut?.state(); return state?.available ? { enabled: state.enabled, key: state.key } : undefined; },
@@ -119,9 +122,10 @@ export function reportWindowPrefs(): void {
   if (report) clearTimeout(report);
   report = setTimeout(() => {
     report = null;
-    void windowPrefValues()
-      .then((values) => serverFetch("/api/window-prefs", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ values }) }))
-      .catch(() => undefined);
+    void asAdmin("/api/window-prefs", async () => {
+      const values = await windowPrefValues();
+      return serverFetch("/api/window-prefs", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ values }) });
+    }, null).catch(() => undefined);
   }, 200);
 }
 

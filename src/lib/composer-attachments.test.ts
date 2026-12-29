@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   appendPastedText,
@@ -9,14 +9,19 @@ import {
   clipboardHasImages,
   clipboardImageFiles,
   composeMessage,
+  dataTransferFiles,
+  dataTransferHasFiles,
   documentMime,
   FILE_MAX_BYTES,
   fileAttachment,
   fileAttachmentFromFile,
   handoffAttachmentImagePreview,
+  IMAGE_MAX_BYTES,
   imageAttachmentFromFile,
+  instanceTakesImages,
   isImageFile,
   optimisticImageAttachment,
+  pasteAttachment,
   PREVIEW_MAX_BYTES,
   releaseAttachmentImagePreview,
   splitTranscriptAttachments,
@@ -71,6 +76,12 @@ function appendPastedTextTests() {
 }
 
 describe("appendPastedText", appendPastedTextTests);
+
+it("keeps a Windows paste's line breaks as the chat box's own, so the shown words line up with the caret", () => {
+  const paste = pasteAttachment("First line\r\n\r\nSecond line\rThird line\n");
+  expect(paste.text).toBe("First line\n\nSecond line\nThird line\n");
+  expect([paste.lines, paste.size]).toEqual([5, paste.text.length]);
+});
 
 function image(path: string): ImageAttachment {
   return {
@@ -405,6 +416,24 @@ describe("isImageFile", () => {
   });
 });
 
+describe("instanceTakesImages", () => {
+  const instance = (instanceId: string, images?: boolean) => ({ instanceId, capabilities: images === undefined ? {} : { images } });
+
+  it("takes an unreadable engine list as unknown, so the server decides", () => {
+    expect(instanceTakesImages([], "claude")).toBe(true);
+  });
+
+  it("follows the listed engine's own capability", () => {
+    expect(instanceTakesImages([instance("claude", true)], "claude")).toBe(true);
+    expect(instanceTakesImages([instance("claude", false)], "claude")).toBe(false);
+    expect(instanceTakesImages([instance("other", true)], "claude")).toBe(false);
+  });
+
+  it("says no to a missing engine when the list itself is readable", () => {
+    expect(instanceTakesImages([instance("other", true)], undefined)).toBe(false);
+  });
+});
+
 function mockClipboardItem(kind: string, type: string, file: File | null = null) {
   function getAsFile() {
     return file;
@@ -482,6 +511,53 @@ describe("clipboardFilesToAttach", () => {
     expect(clipboardFilesToAttach({ files: [png] })).toEqual([]);
     expect(clipboardFilesToAttach({ files: [] })).toEqual([]);
     expect(clipboardFilesToAttach(null)).toEqual([]);
+  });
+});
+
+describe("dataTransferHasFiles", () => {
+  it("recognizes file drags from types, items, or files", () => {
+    const zip = new File([new Uint8Array([0x50, 0x4b])], "archive.zip", { type: "application/zip" });
+    expect(dataTransferHasFiles(null)).toBe(false);
+    expect(dataTransferHasFiles(undefined)).toBe(false);
+    expect(dataTransferHasFiles({ types: ["text/plain"], files: [], items: [mockClipboardItem("string", "text/plain")] })).toBe(false);
+    expect(dataTransferHasFiles({ types: ["Files"], files: [], items: [] })).toBe(true);
+    expect(dataTransferHasFiles({ types: [], files: [], items: [mockClipboardItem("file", "application/zip", zip)] })).toBe(true);
+    expect(dataTransferHasFiles({ files: [zip] })).toBe(true);
+  });
+});
+
+describe("dataTransferFiles", () => {
+  it("returns empty array for missing or empty dataTransfer", () => {
+    expect(dataTransferFiles(null)).toEqual([]);
+    expect(dataTransferFiles(undefined)).toEqual([]);
+    expect(dataTransferFiles({ files: [], items: [] })).toEqual([]);
+  });
+
+  it("extracts dropped files from items when dataTransfer.files is empty", () => {
+    const zip = new File([new Uint8Array([0x50, 0x4b])], "bundle.zip", { type: "application/zip" });
+    expect(dataTransferFiles({
+      types: ["Files"],
+      files: [],
+      items: [
+        mockClipboardItem("string", "text/plain"),
+        mockClipboardItem("file", "application/zip", zip),
+      ],
+    })).toEqual([zip]);
+  });
+
+  it("deduplicates files exposed in both files and items and keeps extra items", () => {
+    const zipFromFiles = new File([new Uint8Array([0x50, 0x4b])], "bundle.zip", { type: "application/zip", lastModified: 100 });
+    const zipClone = new File([new Uint8Array([0x50, 0x4b])], "bundle.zip", { type: "application/zip", lastModified: 100 });
+    const pdf = new File(["%PDF"], "spec.pdf", { type: "application/pdf", lastModified: 200 });
+    expect(dataTransferFiles({
+      files: [zipFromFiles],
+      items: [
+        mockClipboardItem("file", "application/zip", zipFromFiles),
+        mockClipboardItem("file", "application/zip", zipClone),
+        mockClipboardItem("file", "application/pdf", pdf),
+        mockClipboardItem("file", "application/octet-stream", null),
+      ],
+    })).toEqual([zipFromFiles, pdf]);
   });
 });
 
@@ -631,6 +707,57 @@ describe("private document intake", () => {
 });
 
 describe("private image intake", () => {
+  const id = "11111111-1111-4111-8111-111111111111";
+  beforeEach(() => {
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it.each(["headers", "body", "error body"])("bounds a stalled upload waiting for %s without a second send", async (phase) => {
+    vi.useFakeTimers();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (phase === "headers") return new Promise<Response>(() => {});
+      return new Response(new ReadableStream(), { status: phase === "body" ? 201 : 413 });
+    });
+    const file = new File(["abc"], "image.png", { type: "image/png" });
+    const outcome = vi.fn();
+    void imageAttachmentFromFile(file).catch(outcome);
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ name: "TimeoutError" }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives a big picture the time a slow line needs for it", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise<Response>(() => {}));
+    const outcome = vi.fn();
+    void imageAttachmentFromFile(new File([new Uint8Array(IMAGE_MAX_BYTES)], "big.png", { type: "image/png" })).catch(outcome);
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
+    expect(outcome).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(outcome).toHaveBeenCalledWith(expect.objectContaining({ name: "TimeoutError" }));
+  });
+
+  it.each([
+    { path: "/att/22222222-2222-4222-8222-222222222222.png", bytes: 3, mime: "image/png" },
+    { path: `/att/${id}.png`, bytes: 2, mime: "image/png" },
+    { path: `/att/${id}.jpg`, bytes: 3, mime: "image/jpeg" },
+  ])("rejects a receipt for a different upload %j", async (receipt) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(receipt));
+    await expect(imageAttachmentFromFile(new File(["abc"], "x.png", { type: "image/png" }))).rejects.toThrow("invalid image metadata");
+  });
+
+  it("accepts a Windows path for the requested image", async () => {
+    const path = `C:\\data\\attachments\\${id}.png`;
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ path, bytes: 3, mime: "image/png" }));
+    await expect(imageAttachmentFromFile(new File(["abc"], "x.png", { type: "image/png" }))).resolves.toMatchObject({ path });
+  });
+
   it("creates local pixels immediately and keeps their identity through upload", async () => {
     const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:instant-preview");
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({

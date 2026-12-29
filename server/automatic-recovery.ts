@@ -1,5 +1,5 @@
 import type { ProviderAdapter } from "./contracts.ts";
-import { supportsWorkspaceFiles } from "./workspace.ts";
+import { recoveryCapabilityProblem, supportsWorkspaceFiles } from "../shared/recovery-compatibility.ts";
 import { offeredEffortLevels, type ModelSelection } from "../shared/wire.ts";
 
 type Engine = { driverKind: string; capabilities: ProviderAdapter["capabilities"] };
@@ -32,12 +32,28 @@ export function withOfferedReasoning(backup: Backup, engine: (Parameters<typeof 
  * phone is not one of those tools: only Codex and Pi drive one, Claude offers it on every desktop, and no Cloud has a
  * USB port, so counting it left a limited Claude bot with no backup but those two. */
 export function recoveryCapabilityError(from: Engine, to: Engine): string | undefined {
-  if (supportsWorkspaceFiles(from.driverKind) !== supportsWorkspaceFiles(to.driverKind)) {
-    return "The backup cannot use the same workspace.";
+  const problem = recoveryCapabilityProblem(from, to);
+  if (problem === "workspace") {
+    return supportsWorkspaceFiles(to.driverKind)
+      ? "This AI can't keep a project folder (chat-only model), so a backup that works in files can't take over."
+      : "This backup can't continue work in the same project folder (chat-only model).";
   }
-  const tools = ["agentsMcp", "computerMcp", "composioMcp", "dataMcp", "emailMcp", "deviceMcp",
-    "browserMcp", "localComputerMcp", "customMcp", "images"] as const;
-  if (tools.some(key => from.capabilities[key] === true && to.capabilities[key] !== true)) {
-    return "The backup does not support all of this AI's tools and attachments.";
-  }
+  if (problem === "tools") return "This backup can't continue work: it lacks this AI's tools or attachments.";
+}
+
+/** Eligibility is recomputed after each refusal, so positions in the previous list may now belong to other providers. */
+export function untriedBackups(backups: Backup[], current: Backup, attempted: Backup[] = [],
+  givesWay?: (candidate: Backup) => string | null | undefined): Backup[] {
+  const tried = [...attempted, current];
+  return backups.filter(candidate => !tried.some(
+    attempt => attempt.instanceId === candidate.instanceId && attempt.model === candidate.model,
+  ) && !givesWay?.(candidate));
+}
+
+export function recoveryAttempts(previous: Backup[] = [], failed: Backup, selected: Backup): Backup[] {
+  return [...previous, failed, selected];
+}
+
+export function waitForStartupAck(backups: Backup[], current: Backup, attempted?: Backup[]): boolean {
+  return attempted?.length ? untriedBackups(backups, current, attempted).length > 0 : backups.length > 0;
 }

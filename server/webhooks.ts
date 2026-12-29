@@ -8,15 +8,19 @@ import { defuse } from "./records-block.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
 import type { RoutineRunOn } from "./routines.ts";
-import { parseJson, schemaIssue, type JsonValue } from "./schema.ts";
+import { readTriggerFile, writeTriggerFile } from "./trigger-storage.ts";
+import type { EventRouter } from "./routine-events.ts";
+import { schemaIssue, type JsonValue } from "./schema.ts";
 import { AUTHORITY, fromNote, fromNoteWith, webhookWho } from "./provenance-label.ts";
+import { createWebhookSwitchOff } from "./webhook-barred.ts";
+import { cleanPayloadFilter, payloadFilterSchema, previewPayload, serializePayload, taskFromPayload, unmatchedPayloadField } from "./webhook-payload.ts";
 
 export type WebhookTriggerInput = z.input<typeof triggerInputSchema>;
 export type WebhookVerificationSample = z.output<typeof verificationSampleSchema>;
 export type WebhookAttempt = z.output<typeof webhookAttemptSchema>;
 export type WebhookAttemptOutcome = WebhookAttempt["outcome"];
 type StoredWebhookTrigger = z.output<typeof storedWebhookSchema>;
-export type WebhookTrigger = Omit<StoredWebhookTrigger, "secretHash" | "sealedSecret">;
+export type WebhookTrigger = Omit<StoredWebhookTrigger, "secretHash" | "sealedSecret" | "maker">;
 type DeliveryReceipt = z.output<typeof deliveryReceiptSchema>;
 type WebhookFile = z.output<typeof webhookFileSchema>;
 
@@ -57,9 +61,11 @@ export interface WebhookReceiveResult {
 }
 
 export interface WebhookManagerOptions {
+  router?: EventRouter;
   file?: string;
   now?: () => number;
   emit?: (event: WebhookManagerEvent) => void;
+  canChooseEventThread?: (botId: string, threadId: string) => boolean;
   botState: (botId: string) => "ready" | "busy" | "missing";
   enqueue: (input: {
     webhookId: string;
@@ -70,8 +76,11 @@ export interface WebhookManagerOptions {
     deliveryId: string;
     receivedAt: number;
     sameConversation?: boolean;
+    resultsThreadId?: string;
     /** The person's own Run now test, not an outside delivery. */
     byPerson?: boolean;
+    /** The run follows instructions the person set up on the webhook, not a task the request carried. */
+    ownInstructions?: boolean;
   }) => { id: string };
   cancelQueued?: (webhookId: string, message: string) => void;
   pendingRuns?: (webhookId: string) => number;
@@ -86,6 +95,11 @@ export interface WebhookManagerOptions {
   findRun?: (webhookId: string, deliveryId: string) => { id: string } | null;
   /** membership + section rules for a (bot, room) pair; runs on create, on patch, and again per delivery. */
   roomMember?: (botId: string, groupId: string) => { ok: true } | { ok: false; status: number; error: string };
+  /** Whether this webhook's maker may no longer use a bot it reaches (a team's, taken from them): it is switched off
+   * instead of run. */
+  barred?: (webhookId: string) => boolean;
+  /** Ends the unfinished runs of webhooks switched off for that, the one going on now included. */
+  endRuns?: (webhookIds: readonly string[], message: string) => void;
 }
 
 export type WebhookManagerEvent =
@@ -97,11 +111,11 @@ const MAX_DELIVERIES = 2_000;
 const RESTORE_WINDOW_MS = 7 * 24 * 60 * 60_000;
 const MAX_DELETED = 50;
 const MAX_ATTEMPTS = 2_000;
-const MAX_EVENT_CHARS = 48_000;
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT = 10;
 const UNAUTHORIZED_REASON = "Invalid webhook URL or secret";
 const UNAUTHORIZED_BURST_MS = 15 * 60_000;
+export const WEBHOOK_PAUSED = "This webhook is paused";
 export const DEFAULT_MAX_PENDING_RUNS = 3;
 export const MAX_PENDING_RUNS_LIMIT = 50;
 const maxPendingRunsSchema = z.number().int().min(1).max(MAX_PENDING_RUNS_LIMIT);
@@ -109,10 +123,8 @@ const maxPendingRunsSchema = z.number().int().min(1).max(MAX_PENDING_RUNS_LIMIT)
 const runOnSchema = z.enum(["maus", "cloud"]);
 const deliverySchema = z.enum(["run", "post"]);
 const eventTypesSchema = z.array(z.string()).max(20).optional();
-export const PAYLOAD_FILTER_MAX_FIELDS = 10;
-const payloadFilterSchema = z.record(z.string().max(200), z.string().max(200))
-  .refine((filter) => Object.keys(filter).length <= PAYLOAD_FILTER_MAX_FIELDS, `A payload filter takes at most ${PAYLOAD_FILTER_MAX_FIELDS} fields`);
 const triggerInputSchema = z.object({
+  automationId: z.string().uuid().optional(),
   name: z.string(),
   prompt: z.string(),
   botId: z.string(),
@@ -126,7 +138,7 @@ const triggerInputSchema = z.object({
   maxPendingRuns: maxPendingRunsSchema.nullable().optional(),
   sameConversation: z.boolean().optional(),
 });
-const triggerPatchSchema = triggerInputSchema.partial();
+const triggerPatchSchema = triggerInputSchema.partial().extend({ preferredThreadId: z.string().min(1).max(128).nullable().optional() });
 const verificationSampleSchema = z.object({
   receivedAt: z.number().finite().nonnegative(),
   eventName: z.string().optional(),
@@ -134,6 +146,7 @@ const verificationSampleSchema = z.object({
   preview: z.string(),
 });
 const storedWebhookSchema = z.object({
+  automationId: z.string().uuid().optional(),
   id: z.string().min(1),
   endpointId: z.string().min(1),
   name: z.string(),
@@ -148,6 +161,8 @@ const storedWebhookSchema = z.object({
   lastReceivedAt: z.number().finite().nonnegative().optional(),
   lastRunId: z.string().optional(),
   resultsThreadId: z.string().min(1).optional(),
+  preferredThreadId: z.string().min(1).optional(),
+  lastReportedThreadId: z.string().min(1).optional(),
   deliveryCount: z.number().int().nonnegative(),
   verificationPending: z.boolean().optional(),
   verifiedAt: z.number().finite().nonnegative().optional(),
@@ -161,6 +176,8 @@ const storedWebhookSchema = z.object({
   /** The current secret, sealed under WEBHOOK_KEY_FILE beside this file, so the person and the owning bot get the same
    * address back. Never in a public trigger or a workspace backup; absent for a webhook made before it was kept. */
   sealedSecret: z.string().min(1).optional(),
+  /** On a team, the person whose work it is (person-key.ts). Never in a public trigger; absent, it is nobody's. */
+  maker: z.string().min(1).optional().catch(undefined),
 });
 const deliveryReceiptSchema = z.object({
   key: z.string().min(1),
@@ -190,7 +207,6 @@ const webhookFileSchema = z.object({
   /** Webhooks deleted in the last week, kept so a chat Undo can bring one back with its URL and secret. */
   deleted: z.array(deletedWebhookSchema).optional(),
 });
-const taskPayloadSchema = z.object({ task: z.string().optional(), message: z.string().optional() });
 const statusErrorSchema = z.object({ status: z.number().int().optional() });
 
 function fail(status: number, message: string): never {
@@ -223,41 +239,6 @@ function newSecret(): string {
   return `whsec_${randomBytes(32).toString("base64url")}`;
 }
 
-/** Trimmed fields with a value; none left means no filter. */
-function cleanPayloadFilter(filter: Record<string, string> | null | undefined): Record<string, string> | undefined {
-  if (!filter) return undefined;
-  const entries = Object.entries(filter)
-    .map(([field, value]) => [field.trim().slice(0, 200), String(value).trim().slice(0, 200)] as const)
-    .filter(([field, value]) => field && value);
-  if (entries.length > PAYLOAD_FILTER_MAX_FIELDS) fail(400, `A payload filter takes at most ${PAYLOAD_FILTER_MAX_FIELDS} fields`);
-  return entries.length ? Object.fromEntries(entries) : undefined;
-}
-
-/** Every value at a dotted path; a list along the way is searched item by item unless the step is its index. */
-function valuesAt(node: unknown, path: readonly string[]): unknown[] {
-  if (!path.length) return Array.isArray(node) ? node : [node];
-  const [step, ...rest] = path;
-  if (Array.isArray(node)) {
-    return /^\d+$/.test(step) ? valuesAt(node[Number(step)], rest) : node.flatMap((item) => valuesAt(item, path));
-  }
-  if (node && typeof node === "object" && Object.prototype.hasOwnProperty.call(node, step)) {
-    return valuesAt((node as Record<string, unknown>)[step], rest);
-  }
-  return [];
-}
-
-/** The first filter field the payload does not match, or null when every field matches (or there is no filter). */
-export function unmatchedPayloadField(filter: Record<string, string> | undefined, payload: unknown): string | null {
-  for (const [field, expected] of Object.entries(filter ?? {})) {
-    const want = expected.trim().toLowerCase();
-    const found = valuesAt(payload, field.split(".")).some((value) =>
-      (typeof value === "string" || typeof value === "number" || typeof value === "boolean" || value === null)
-        && String(value).trim().toLowerCase() === want);
-    if (!found) return field;
-  }
-  return null;
-}
-
 function cleanInput(input: WebhookTriggerInput): CleanWebhookInput {
   const name = input.name.trim().slice(0, 80);
   const prompt = input.prompt.trim().slice(0, 20_000);
@@ -283,6 +264,10 @@ function cleanInput(input: WebhookTriggerInput): CleanWebhookInput {
   if (eventTypes.length) clean.eventTypes = eventTypes;
   const payloadFilter = cleanPayloadFilter(input.payloadFilter);
   if (payloadFilter) clean.payloadFilter = payloadFilter;
+  if (input.automationId) {
+    if (input.delivery === "post" || input.groupId || input.sameConversation) fail(400, "Code routes cannot post to chat or choose a conversation");
+    clean.automationId = input.automationId;
+  }
   if (input.delivery) clean.delivery = input.delivery;
   const groupId = typeof input.groupId === "string" ? input.groupId.trim() : "";
   if (groupId && clean.delivery !== "post") fail(400, "a webhook room is only for delivery \"post\" webhooks");
@@ -298,41 +283,15 @@ function parseTriggerInput(value: JsonValue): WebhookTriggerInput {
   return parsed.data;
 }
 
-function parseTriggerPatch(value: JsonValue): Partial<WebhookTriggerInput> {
+function parseTriggerPatch(value: JsonValue): z.output<typeof triggerPatchSchema> {
   const parsed = triggerPatchSchema.safeParse(value);
   if (!parsed.success) invalidInput(parsed.error);
   return parsed.data;
 }
 
 function publicTrigger(trigger: StoredWebhookTrigger): WebhookTrigger {
-  const { secretHash: _secretHash, sealedSecret: _sealedSecret, ...safe } = trigger;
+  const { secretHash: _secretHash, sealedSecret: _sealedSecret, maker: _maker, ...safe } = trigger;
   return { ...safe };
-}
-
-function serializePayload(payload: JsonValue): string {
-  let text: string;
-  const plainText = z.string().safeParse(payload);
-  if (plainText.success) text = plainText.data;
-  else {
-    try {
-      text = JSON.stringify(payload, null, 2) ?? String(payload);
-    } catch {
-      text = String(payload);
-    }
-  }
-  if (text.length <= MAX_EVENT_CHARS) return text;
-  return `${text.slice(0, MAX_EVENT_CHARS)}\n\n[Payload truncated by OpenMausBot]`;
-}
-
-function previewPayload(payload: JsonValue): string {
-  return serializePayload(payload).replace(/\s+/g, " ").trim().slice(0, 2_000);
-}
-
-function taskFromPayload(payload: JsonValue): string {
-  const parsed = taskPayloadSchema.safeParse(payload);
-  if (!parsed.success) return "";
-  const task = parsed.data.task ?? parsed.data.message ?? "";
-  return task.trim().slice(0, 20_000);
 }
 
 export const WEBHOOK_EVENT_DATA = "[UNTRUSTED WEBHOOK EVENT DATA]";
@@ -388,13 +347,16 @@ export class WebhookManager {
   private rate = new Map<string, number[]>();
   /** Saves are refused while set, so an empty state never overwrites an unreadable file. */
   private unreadable = false;
+  private readonly switchOff = createWebhookSwitchOff<StoredWebhookTrigger>({
+    now: () => this.now(), emit: (trigger) => this.emit(trigger), endRuns: (ids) => this.options.endRuns?.(ids, WEBHOOK_PAUSED), save: () => this.save(),
+  });
 
   constructor(options: WebhookManagerOptions) {
     this.options = options;
     this.file = options.file ?? join(DATA_DIR, "webhooks.json");
     this.now = options.now ?? Date.now;
     try {
-      const parsed = webhookFileSchema.safeParse(parseJson(readFileSync(this.file, "utf8")));
+      const parsed = webhookFileSchema.safeParse(readTriggerFile(this.file, "webhooks"));
       if (!parsed.success) throw parsed.error;
       this.webhooks = parsed.data.webhooks;
       this.deliveries = parsed.data.deliveries.slice(-MAX_DELIVERIES);
@@ -458,9 +420,14 @@ export class WebhookManager {
     return this.attempts.map((attempt) => ({ ...attempt }));
   }
 
-  create(input: JsonValue): CreatedWebhook {
+  /** `maker`: on a team, the person who has it made. */
+  create(input: JsonValue, maker?: string | null): CreatedWebhook {
     this.assertWritable();
     const clean = cleanInput(parseTriggerInput(input));
+    if (clean.automationId) {
+      if (!this.options.router) fail(503, "Code routing unavailable");
+      this.options.router.check(clean.automationId, clean.botId);
+    }
     if (this.options.botState(clean.botId) === "missing") fail(400, "That MAUS no longer exists");
     if (clean.groupId) this.assertRoomMember(clean.botId, clean.groupId);
     const now = this.now();
@@ -469,6 +436,7 @@ export class WebhookManager {
       id: randomUUID(),
       endpointId: newEndpointId(),
       ...clean,
+      ...(maker ? { maker } : {}),
       secretHash: hashSecret(secret),
       ...this.seal(secret),
       createdAt: now,
@@ -486,7 +454,8 @@ export class WebhookManager {
   adopt(record: WebhookTrigger): WebhookTrigger {
     this.assertWritable();
     const held = this.webhooks.find((candidate) => candidate.id === record.id);
-    const clean = cleanInput({ name: record.name, prompt: record.prompt, botId: record.botId, runOn: record.runOn, delivery: record.delivery,
+    if (held && held.automationId !== record.automationId) fail(409, "Different webhook action");
+    const clean = cleanInput({ automationId: record.automationId, name: record.name, prompt: record.prompt, botId: record.botId, runOn: record.runOn, delivery: record.delivery,
       groupId: record.groupId ?? null, enabled: held?.enabled ?? false, eventTypes: record.eventTypes, payloadFilter: record.payloadFilter, maxPendingRuns: record.maxPendingRuns ?? null,
       sameConversation: record.sameConversation });
     if (this.options.botState(clean.botId) === "missing") fail(409, "Its bot is not on this server yet");
@@ -507,13 +476,19 @@ export class WebhookManager {
     return publicTrigger(trigger);
   }
 
-  update(id: string, value: JsonValue): WebhookTrigger | null {
+  /** `maker`: whose it is from now on, null for nobody's; left out, it stays whose it was. */
+  update(id: string, value: JsonValue, maker?: string | null): WebhookTrigger | null {
     this.assertWritable();
     const trigger = this.webhooks.find((candidate) => candidate.id === id);
     if (!trigger) return null;
     const patch = parseTriggerPatch(value);
+    if (patch.automationId !== undefined && patch.automationId !== trigger.automationId) fail(409, "Create a new webhook to change its code route");
+    if (trigger.automationId && patch.botId && trigger.botId !== patch.botId) fail(409, "A code route belongs to its bot");
+    if (trigger.verificationPending && patch.enabled === true) {
+      fail(409, "Send one sample event to this automation's address before turning it on.");
+    }
     const clean = cleanInput({
-      name: patch.name ?? trigger.name,
+      automationId: trigger.automationId, name: patch.name ?? trigger.name,
       prompt: patch.prompt ?? trigger.prompt,
       botId: patch.botId ?? trigger.botId,
       runOn: patch.runOn ?? trigger.runOn,
@@ -521,7 +496,7 @@ export class WebhookManager {
       delivery: patch.delivery ?? trigger.delivery,
       groupId: patch.groupId === undefined ? trigger.groupId : patch.groupId,
       enabled: patch.enabled ?? trigger.enabled,
-      verificationPending: patch.verificationPending ?? trigger.verificationPending,
+      verificationPending: trigger.verificationPending,
       eventTypes: patch.eventTypes ?? trigger.eventTypes,
       payloadFilter: patch.payloadFilter === undefined ? trigger.payloadFilter : patch.payloadFilter,
       maxPendingRuns: patch.maxPendingRuns === undefined ? trigger.maxPendingRuns : patch.maxPendingRuns,
@@ -529,18 +504,35 @@ export class WebhookManager {
     });
     if (this.options.botState(clean.botId) === "missing") fail(400, "That MAUS no longer exists");
     if (clean.groupId) this.assertRoomMember(clean.botId, clean.groupId);
+    if (patch.preferredThreadId && (clean.groupId || !this.options.canChooseEventThread?.(clean.botId, patch.preferredThreadId))) fail(400, "Choose an available conversation belonging to this bot");
+    if (clean.botId !== trigger.botId || clean.groupId) {
+      delete trigger.lastReportedThreadId;
+      delete trigger.resultsThreadId;
+    }
+    if (patch.preferredThreadId) trigger.preferredThreadId = patch.preferredThreadId;
+    else if (patch.preferredThreadId === null || clean.botId !== trigger.botId || clean.groupId) delete trigger.preferredThreadId;
     Object.assign(trigger, clean, { updatedAt: this.now() });
     if (!clean.eventTypes?.length) delete trigger.eventTypes;
     if (!clean.payloadFilter) delete trigger.payloadFilter;
     if (!clean.groupId) delete trigger.groupId;
     if (clean.maxPendingRuns === undefined) delete trigger.maxPendingRuns;
     if (!clean.sameConversation) delete trigger.sameConversation;
+    if (maker) trigger.maker = maker;
+    else if (maker === null) delete trigger.maker;
     if (patch.enabled === false) {
       this.options.cancelQueued?.(trigger.id, "The webhook was paused before this delivery started");
     }
     this.save();
     this.emit(trigger);
     return publicTrigger(trigger);
+  }
+
+  rememberReport(id: string, botId: string, threadId: string): void {
+    const trigger = this.webhooks.find((item) => item.id === id && item.botId === botId);
+    if (!trigger || trigger.lastReportedThreadId === threadId) return;
+    trigger.lastReportedThreadId = threadId;
+    this.save();
+    this.emit(trigger);
   }
 
   remove(id: string): boolean {
@@ -569,8 +561,38 @@ export class WebhookManager {
     this.deleted = this.deleted.filter((candidate) => candidate !== entry);
     this.webhooks.unshift(trigger);
     this.save();
+    this.endBarred();
     this.emit(trigger);
     return publicTrigger(trigger);
+  }
+
+  /** Whose work a webhook is, and what its calls reach. */
+  work(id: string): { maker: string | null; botId: string; groupId?: string } | undefined {
+    const trigger = this.webhooks.find((candidate) => candidate.id === id);
+    return trigger && { maker: trigger.maker ?? null, botId: trigger.botId, groupId: trigger.groupId };
+  }
+
+  /** Whether its maker may no longer have it run. */
+  barred(id: string): boolean {
+    return this.options.barred?.(id) === true;
+  }
+
+  /** Whether it takes no calls now. */
+  off(id: string): boolean {
+    return this.barred(id) || !this.webhooks.some((trigger) => trigger.id === id && trigger.enabled);
+  }
+
+  /** Switches off every webhook its maker may no longer have run: with the routines' own pass (routines.ts `endBarred`),
+   * and before a call is taken. */
+  endBarred(): void {
+    this.switchOff.pass(this.webhooks.filter((trigger) => (trigger.enabled || (this.options.pendingRuns?.(trigger.id) ?? 0) > 0) && this.barred(trigger.id)));
+  }
+
+  /** Someone left the team. What they made is off and nobody's, for whoever may to turn on again: they still know the
+   * address, as they would a key (bot-api.ts `revokeMintedBy`). Returns what was on; throws until that is saved. */
+  left(person: string): Array<{ id: string; name: string; botId: string }> {
+    this.assertWritable();
+    return this.switchOff.left(person, this.webhooks, this.deleted.map((entry) => entry.webhook));
   }
 
   rotateSecret(id: string): { webhook: WebhookTrigger; secret: string } | null {
@@ -686,7 +708,9 @@ export class WebhookManager {
   /** Everything a delivery must clear before it can touch anything: pause, bot, event type, duplicates, queue depth, rate.
    *  An ignored or duplicate event comes back as its finished receipt. */
   private admit(trigger: StoredWebhookTrigger, event: WebhookEvent, byPerson: boolean, now: number): { deliveryId: string } | { receipt: WebhookReceiveResult } {
-    if (!trigger.enabled && !byPerson) fail(409, "This webhook is paused");
+    const barred = this.barred(trigger.id);
+    if (barred) this.endBarred();
+    if (barred || (!trigger.enabled && !byPerson)) fail(409, WEBHOOK_PAUSED);
     if (this.options.botState(trigger.botId) === "missing") fail(410, "The assigned MAUS no longer exists");
 
     const ignore = (reason: string) => {
@@ -809,10 +833,12 @@ export class WebhookManager {
     const admitted = this.admit(trigger, event, byPerson, now);
     if ("receipt" in admitted) return admitted.receipt;
     const { deliveryId } = admitted;
+    const choice = trigger.preferredThreadId ?? trigger.lastReportedThreadId;
+    const preferred = choice && this.options.canChooseEventThread?.(trigger.botId, choice) ? choice : undefined;
     if (trigger.delivery === "post") {
       // Never fall through to a task run.
       if (!this.options.post) fail(503, "This server cannot post webhook messages to chat");
-      const threadId = this.options.resolvePostThread?.(trigger, false);
+      const threadId = preferred ?? this.options.resolvePostThread?.(trigger, false);
       if (!threadId) fail(503, "This server could not resolve a destination thread for this delivery");
       if (threadId !== trigger.resultsThreadId) {
         trigger.resultsThreadId = threadId;
@@ -822,6 +848,7 @@ export class WebhookManager {
       const text =
         raw && typeof raw === "object" && typeof raw.text === "string" && raw.text.trim() ? raw.text : serializePayload(event.payload);
       this.options.post(trigger.botId, threadId, text.slice(0, 20000));
+      if (this.options.canChooseEventThread?.(trigger.botId, threadId)) trigger.lastReportedThreadId = threadId;
       this.deliveries.push({ key: `${trigger.endpointId}:${deliveryId}`, runId: "post", at: now });
       if (this.deliveries.length > MAX_DELIVERIES) this.deliveries.splice(0, this.deliveries.length - MAX_DELIVERIES);
       trigger.lastReceivedAt = now;
@@ -832,7 +859,9 @@ export class WebhookManager {
       this.emit(trigger);
       return { deliveryId, duplicate: false };
     }
-    const run = this.options.enqueue({
+    const run = trigger.automationId ? (this.options.router ?? fail(503, "Code routing unavailable")).deliver(trigger.automationId,
+      { source: "webhook", botId: trigger.botId, triggerId: trigger.id, deliveryId },
+      { triggerId: trigger.id, deliveryId, name: event.eventName ?? null, payload: event.payload, test: byPerson }) : this.options.enqueue({
       webhookId: trigger.id,
       webhookName: trigger.name,
       prompt: eventPrompt(trigger, event, now, deliveryId),
@@ -841,7 +870,9 @@ export class WebhookManager {
       deliveryId,
       receivedAt: now,
       sameConversation: trigger.sameConversation,
+      ...(preferred ? { resultsThreadId: preferred } : {}),
       ...(byPerson ? { byPerson: true } : {}),
+      ...(trigger.prompt.trim() ? { ownInstructions: true } : {}),
     });
     this.deliveries.push({ key: `${trigger.endpointId}:${deliveryId}`, runId: run.id, at: now });
     if (this.deliveries.length > MAX_DELIVERIES) {
@@ -943,10 +974,6 @@ export class WebhookManager {
   private save(): void {
     if (this.unreadable) return;
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileAtomic(
-      this.file,
-      JSON.stringify({ version: 1, webhooks: this.webhooks, deliveries: this.deliveries, attempts: this.attempts, deleted: this.deleted } satisfies WebhookFile, null, 2),
-      { mode: 0o600 },
-    );
+    writeTriggerFile(this.file, "webhooks", { version: 1, webhooks: this.webhooks, deliveries: this.deliveries, attempts: this.attempts, deleted: this.deleted } satisfies WebhookFile);
   }
 }

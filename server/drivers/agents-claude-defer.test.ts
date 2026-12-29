@@ -9,7 +9,7 @@ import { ALWAYS_LOAD_META, CLAUDE_ALWAYS_LOADED_TOOL_NAMES, CLAUDE_CHIEF_ALWAYS_
 import { agentsToolList } from "./agents-mcp.ts";
 
 const PROXY_SOURCE = join(dirname(fileURLToPath(import.meta.url)), "agents-proxy.ts");
-const BASE = { OMB_BOT_ID: "bot-defer", OMB_CHIEF_OF_STAFF: "1", OMB_COMPUTER_SELECTION: "1", OMB_SKILL_AUTHORING_ENABLED: "0", OMB_SHARED_COMPUTERS_ENABLED: "0", OMB_VOICE_NOTES: "0" };
+const BASE = { OMB_BOT_ID: "bot-defer", OMB_CHIEF_OF_STAFF: "1", OMB_COMPUTER_SELECTION: "1", OMB_INLINE_PAGES: "1", OMB_SKILL_AUTHORING_ENABLED: "0", OMB_SHARED_COMPUTERS_ENABLED: "0", OMB_VOICE_NOTES: "0" };
 /** The catalog wire test's default and fullest profiles (both a Chief's), and a bot that is not a Chief. */
 const PROFILES: Record<string, Record<string, string>> = {
   default: BASE,
@@ -25,10 +25,10 @@ const DEFER = { [DEFER_TOOLS_ENV]: "1" };
 
 /** Bytes Claude Code sends up front for the agents server when the budget was last set; each may move at most 2%. */
 const UP_FRONT_BASELINE: Record<string, { whole: number; deferred: number }> = {
-  default: { whole: 3896, deferred: 1386 },
-  specialist: { whole: 1495, deferred: 1214 },
-  fullest: { whole: 3896, deferred: 1747 },
-  board: { whole: 3896, deferred: 1820 },
+  default: { whole: 3825, deferred: 1509 },
+  specialist: { whole: 1344, deferred: 1337 },
+  fullest: { whole: 3825, deferred: 1870 },
+  board: { whole: 3825, deferred: 1943 },
 };
 
 const listed = (env: Record<string, string>) => agentsToolList(env).listed as Array<{ name: string; description: string; inputSchema: unknown; _meta?: Record<string, unknown> }>;
@@ -46,6 +46,16 @@ describe("agents tools deferred on a Claude turn", () => {
       for (const name of ["memory_update", "attach_file"]) expect(marked(tools.find((tool) => tool.name === name)!), name).toBe(true);
       expect(listed(env).some((tool) => tool._meta !== undefined)).toBe(false);
       expect(listed({ ...env, ...DEFER, [TOOL_BRIDGE_ENV]: "1" }).some((tool) => tool._meta !== undefined)).toBe(false);
+    }
+  });
+
+  it("lists skill_manage exactly as memory_update wherever skills are on: named up front, loaded by one search", () => {
+    for (const env of [PROFILES.fullest!, { ...PROFILES.fullest!, OMB_CHIEF_OF_STAFF: "0" }]) {
+      const tools = listed({ ...env, ...DEFER });
+      const memory = tools.find((tool) => tool.name === "memory_update")!;
+      const skills = tools.find((tool) => tool.name === "skill_manage")!;
+      expect(marked(skills)).toBe(marked(memory));
+      expect(claudeUpFrontBytes([skills]).deferred).toBe(Buffer.byteLength("mcp__agents__skill_manage\n"));
     }
   });
 

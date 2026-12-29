@@ -8,7 +8,7 @@ import {
 } from "./prepare-cloudflared.mjs";
 import { fileURLToPath } from "node:url";
 import { verifyBrowserBundle } from "./prepare-browser.mjs";
-import { pinnedDuckdbVersion, pinnedOnePasswordVersion, pinnedResvgVersion, verifyDuckdbTree } from "./prepare-duckdb.mjs";
+import { pinnedClaudeSdkVersion, pinnedCursorSdkVersion, pinnedDuckdbVersion, pinnedOnePasswordVersion, pinnedResvgVersion, verifyDuckdbTree } from "./prepare-duckdb.mjs";
 import { LIPO_ARCH, isMachO, writeThinMachO } from "./mac-thin.mjs";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,7 +29,7 @@ async function requireRegularFile(file, mode) {
   if (mode !== undefined) await chmod(file, mode);
 }
 
-async function validateCloudflared(resources, platform, required) {
+async function validateCloudflared(resources, platform, arch, required) {
   const root = path.join(resources, "cloudflared");
   try {
     await lstat(root);
@@ -51,7 +51,7 @@ async function validateCloudflared(resources, platform, required) {
   const target = executableTarget(await readFile(executable));
   const allowed = {
     darwin: new Set(["darwin-arm64", "darwin-x64"]),
-    linux: new Set(["linux-x64"]),
+    linux: new Set([`linux-${arch}`]),
     win32: new Set(["win32-x64"]),
   }[platform];
   if (!allowed?.has(target)) {
@@ -91,7 +91,7 @@ async function validateDuckdb(resources, platform, arch, required) {
   if (!present && !required) return;
   if (!arch) throw new Error(`Unsupported DuckDB package architecture: ${arch}`);
   await requireRealDirectory(duckdb, platform === "win32" ? undefined : 0o755);
-  await verifyDuckdbTree(duckdb, platform, arch, pinnedDuckdbVersion(root), pinnedResvgVersion(root), pinnedOnePasswordVersion(root));
+  await verifyDuckdbTree(duckdb, platform, arch, pinnedDuckdbVersion(root), pinnedResvgVersion(root), pinnedOnePasswordVersion(root), pinnedCursorSdkVersion(root), pinnedClaudeSdkVersion(root));
 }
 
 // Google ships macOS Platform Tools universal, and the shared top-level
@@ -123,13 +123,13 @@ export default async function afterPack(context) {
       ? path.join(context.appOutDir, "OpenMausBot.app", "Contents", "Resources")
       : path.join(context.appOutDir, "resources")
   );
-  await validateCloudflared(resources, context.electronPlatformName, Boolean(context.packager));
+  const arch = { 1: "x64", 3: "arm64" }[context.arch];
+  await validateCloudflared(resources, context.electronPlatformName, arch, Boolean(context.packager));
   const browserRoot = path.join(resources, "browser-engine");
   const hasBrowser = await lstat(browserRoot).then(() => true, (error) => {
     if (error?.code === "ENOENT") return false;
     throw error;
   });
-  const arch = { 1: "x64", 3: "arm64" }[context.arch];
   // electron-builder warns and skips missing extraResources. A real package
   // must fail here, before signing, rather than silently ship without Chrome.
   if (hasBrowser || context.packager) {
@@ -137,9 +137,13 @@ export default async function afterPack(context) {
     await verifyBrowserBundle(browserRoot, `${context.electronPlatformName}-${arch}`);
   }
   await validateDuckdb(resources, context.electronPlatformName, arch, Boolean(context.packager));
+  if (context.electronPlatformName === "win32") {
+    const { buildWindowsLauncher, windowsLauncherPath } = await import("../server/browser/chrome/wrapper.ts");
+    await buildWindowsLauncher(windowsLauncherPath(resources));
+  }
   if (context.electronPlatformName === "darwin") await thinMacPlatformTools(resources, arch);
 
-  if (context.electronPlatformName !== "linux") return;
+  if (context.electronPlatformName !== "linux" || arch === "arm64") return;
 
   const cuaRoot = path.join(resources, "cua-linux-x64");
   const licenses = path.join(cuaRoot, "licenses");

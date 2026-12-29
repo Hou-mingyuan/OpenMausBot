@@ -1,16 +1,17 @@
 // Half-duplex: the dictation helper is Apple's SFSpeechRecognizer on raw AVAudioEngine input with no echo cancellation,
 // so a mic open during playback transcribes the bot's own voice back. The buffer-backed recognizer does not finalize on
 // silence; the helper ends the stream.
-import { useCallback, useEffect, useId, useRef, useState } from "react";
-import { AudioLines, Check, ChevronDown, Loader2, Phone, PhoneOff, X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useId, useRef, useState } from "react";
+import { AudioLines, Check, ChevronDown, Phone, PhoneOff } from "lucide-react";
 
 import { useShowThreads } from "@/lib/thread-preferences";
-import { openBot, visibleMessages, type Bot } from "@/state/store";
+import { openBot, visibleMessages, type Bot, type Message } from "@/state/store";
 import { useStoreRef } from "@/state/store-ref";
 import { sameFields, useStoreActions, useStoreDispatch, useStoreSelector } from "@/state/store-select"; import { isNewChatThread } from "@/state/new-chat";
 import { cn } from "@/lib/cn";
 import { useMenuMotion } from "./MenuMotion";
-import { currentCall, deferCallCleanup, endCall, startCall, useOnCall } from "@/lib/call";
+import { callKey, currentCall, endCall, newSince, startCall, useOnCall } from "@/lib/call";
+import { useCallLevel } from "@/lib/call-level";
 import { CALL_MODES, callModeHint, effectiveCallMode, setCallMode, useCallMode, type CallMode } from "@/lib/call-mode";
 import { chineseConsent, NO, YES } from "../../shared/call-consent";
 import { dismissStartPrompt, hangUpLiveCall, isLiveCallRunning, startLiveCall, useLiveMedia } from "@/lib/live-call-media";
@@ -27,15 +28,23 @@ import { isRoutineApproval, isSkillApproval, pendingApprovals, spokenApprovalPro
 import { titledCard } from "./ApprovalCard";
 import { callStarted } from "@/lib/product-events";
 import { useDesktopCapabilities } from "./DesktopCapabilities";
-import { callCapabilityHelp, type CallCapabilityHelp } from "@/lib/call-capability";
+import { callCapabilityHelp, turnsNeedNewerApp, type CallCapabilityHelp } from "@/lib/call-capability";
 import { onCallStartRequest } from "@/lib/call-start-request";
-import { CALL_ENDPOINT_MS, callSpeechEndNote, listensHere, missingListenKey, speechBridge } from "@/lib/speech";
+import { callSpeechEndFix, callSpeechEndNote, listenKeyId, missingListenKey, speechBridge, speechCapabilities } from "@/lib/speech";
+import { callPauseMs } from "../../shared/live-call";
+import { openKeySettings } from "./keys/key-focus";
+import { MeetingVoices } from "./MeetingVoices";
 import { VoiceSetupDialog } from "./lazy-screens";
 import { openBotSettings } from "./bot-panel/panel-link";
 import { MENU_SHEET } from "./menu-recipe";
-import { DismissWarning } from "./DismissWarning";
-
-type Phase = "listening" | "sending" | "working" | "speaking";
+import { useRoomSpeech } from "@/lib/use-room-speech";
+import { TurnsCallGuard, turnsCallKey } from "./TurnsCallGuard";
+import { TurnsCallBar } from "./TurnsCallBar";
+import { TurnsCallVoice, turnsPhase, type TurnsPhase as Phase } from "@/lib/turns-call-voice";
+import { onStopPressed } from "@/lib/stop-turn";
+import { liveReplies, liveRepliesLost, onLiveReplies } from "@/state/live-reply";
+import { isStoppedTurnName } from "../../shared/client-cancel";
+import type { KeyId } from "./keys/key-catalog";
 
 /** `panel`: the small round button beside the bot in its panel, with no chevron. It leaves the composer's + menu to the
  * composer's own button: two buttons answering it would start two calls. */
@@ -63,6 +72,7 @@ export function CallButton({ bot, placement = "header", fill, ink, inverse, mode
       ink={ink}
       inverse={inverse}
       modeMenu={modeMenu}
+      nativeRoom={Boolean(globalThis.window?.ogb?.roomSpeech)}
       targetId={bot.id}
       targetName={bot.name}
       threadId={bot.threadId}
@@ -83,9 +93,12 @@ export function CallTargetButton({
   liveOverride,
   voices,
   setupBotId,
+  meetingMembers,
   requireExplicitVoices,
+  nativeRoom = false,
   liveCapable = false,
   onStart,
+  startTurns,
   placement = "header",
   fill,
   ink = "#ffffff",
@@ -103,14 +116,20 @@ export function CallTargetButton({
   liveOverride?: NonNullable<Bot["liveOverride"]>["provider"];
   voices: Array<string | undefined>;
   setupBotId?: string;
+  meetingMembers?: Bot[];
   requireExplicitVoices: boolean;
+  nativeRoom?: boolean;
   liveCapable?: boolean;
   onStart: (mode: CallMode) => void;
+  /** Starts the Take turns call in place of this button, once voice and dictation are ready: a room meeting makes its
+   * thread first. */
+  startTurns?: () => void;
 }) {
   const { config, liveCall } = useStoreSelector((state) => ({ config: state.config, liveCall: state.liveCall }), sameFields);
   const { dispatch, flushBotPatches } = useStoreActions();
   const showThreads = useShowThreads();
-  const { capabilities, ready: capabilitiesReady } = useDesktopCapabilities();
+  const { capabilities: desktop, ready: capabilitiesReady } = useDesktopCapabilities();
+  const capabilities = meetingMembers ? speechCapabilities(desktop, config) : desktop;
   const media = useLiveMedia();
   const liveThreadId = liveCapable ? threadId : undefined;
   const canLive = liveThreadId !== undefined;
@@ -121,9 +140,10 @@ export function CallTargetButton({
   const onCall = useOnCall() === targetId;
   const active = onCall || onLiveCall;
   const remoteClient = globalThis.window?.ogb?.remoteClient?.active === true;
-  const capabilityHelp = capabilitiesReady
-    ? callCapabilityHelp(capabilities, Boolean(speechBridge(config)?.speechStart), missingListenKey(capabilities, config))
-    : null;
+  const missingKey = capabilitiesReady ? missingListenKey(capabilities, config) : null;
+  const capabilityHelp = !capabilitiesReady ? null : nativeRoom
+    ? turnsNeedNewerApp(config)
+    : callCapabilityHelp(capabilities, Boolean(speechBridge(config)?.speechStart), missingKey);
   const supported = capabilitiesReady && !capabilityHelp;
   const localVoice = localSystemVoiceActive();
   const configured = localVoice || Boolean(config?.tts?.configured);
@@ -131,8 +151,8 @@ export function CallTargetButton({
   const voiceReady =
     localVoice ||
     (configured && (requireExplicitVoices ? everyTargetHasVoice : Boolean(config?.tts?.ready || everyTargetHasVoice)));
-  const turnsHere = !capabilitiesReady || listensHere(capabilities, config);
-  const mode = effectiveCallMode(useCallMode(), { turnsHere, canLive });
+  const turnsCanRun = !capabilitiesReady || (nativeRoom ? !capabilityHelp : capabilities.dictation.available);
+  const mode = effectiveCallMode(useCallMode(), { turnsCanRun, canLive });
   const liveMode = canLive && mode === "live";
   const turnsReady = capabilitiesReady && supported && voiceReady;
   const unavailable = !active && !liveElsewhere && !liveMode && !turnsReady;
@@ -140,6 +160,8 @@ export function CallTargetButton({
   const voiceSetupRequired = capabilitiesReady && supported && !voiceReady;
   const cloudHome = config?.cloudHome === true;
   const [helpOpen, setHelpOpen] = useState(false);
+  const [roomSetup, setRoomSetup] = useState(false);
+  const canSetRoom = voiceSetupRequired && meetingMembers?.length && !remoteClient && !cloudHome && capabilities.host.platform === "darwin" && (!configured || config?.tts?.provider === "system");
   const [voiceSetupOpen, setVoiceSetupOpen] = useState(false);
   const [voiceSetupBotId, setVoiceSetupBotId] = useState(setupBotId);
   if (voiceSetupRequired && setupBotId !== voiceSetupBotId) setVoiceSetupBotId(setupBotId);
@@ -182,7 +204,7 @@ export function CallTargetButton({
     : capabilityHelp
       ? capabilityHelp.reason
         : !configured
-          ? t("call.turns.setUpVoiceReason")
+          ? t(capabilities.host.platform === "win32" ? "call.turns.setUpVoiceReasonWindows" : "call.turns.setUpVoiceReason")
           : !voiceReady
             ? voices.length > 1
               ? t("call.turns.groupVoicesReason")
@@ -218,7 +240,8 @@ export function CallTargetButton({
         const saved = await flushBotPatches?.(targetId);
         if (pending.waiting === request) pending.waiting = 0;
         const provider = (saved ? saved.liveOverride?.provider : liveOverride) ?? config?.live?.provider;
-        if (pending.request === request) void startLiveCall({ botId: targetId, threadId: thread, provider });
+        const verbatim = provider === "gemini" && config?.live?.freeTalk !== true ? { verbatim: { voiceId: voices[0], playbackRate: config?.tts?.playbackRate } } : {};
+        if (pending.request === request) void startLiveCall({ botId: targetId, threadId: thread, provider, ...verbatim });
       };
       pending.waiting = request;
       if (isNewChatThread(liveThreadId)) {
@@ -227,12 +250,14 @@ export function CallTargetButton({
       } else void live(liveThreadId);
       return;
     }
+    if (canSetRoom) { setRoomSetup(true); return; }
     if (!turnsReady) {
       setHelpOpen(true);
       return;
     }
     onStart("turns");
-    startCall(targetId);
+    if (startTurns) startTurns();
+    else startCall(targetId);
   };
 
   // The Simple composer's + menu: the same choice as this button's own call-mode menu, which it replaces there.
@@ -289,6 +314,7 @@ export function CallTargetButton({
             closePopovers();
             return;
           }
+          if (canSetRoom) { start("turns"); return; }
           if (unavailable) {
             setMenuOpen(false);
             setHelpOpen((open) => !open);
@@ -360,7 +386,7 @@ export function CallTargetButton({
         <CallModeMenu
           id={menuId}
           mode={mode}
-          turnsUnavailable={turnsHere ? null : capabilityHelp}
+          turnsUnavailable={turnsCanRun ? null : capabilityHelp}
           placement={placement}
           cloudHome={cloudHome}
           onClose={closePopovers}
@@ -390,7 +416,19 @@ export function CallTargetButton({
         >
           <div className="text-[13px] font-medium text-ink">{t("call.turns.unavailable")}</div>
           <div className="mt-1 text-[12px] leading-[1.45] text-ink-secondary">{reason}</div>
-          {canLive && (
+          {missingKey ? (
+            <button
+              type="button"
+              data-call-add-key={missingKey}
+              onClick={() => {
+                closePopovers();
+                dispatch(openKeySettings(listenKeyId(missingKey)));
+              }}
+              className="mt-2.5 rounded-lg bg-accent px-3 py-1.5 text-[12px] font-medium text-accent-ink hover:brightness-110"
+            >
+              {t("call.turns.addListenKey")}
+            </button>
+          ) : canLive && !(voiceSetupRequired && setupBot) && (
             <button
               type="button"
               onClick={() => {
@@ -425,6 +463,12 @@ export function CallTargetButton({
         </div>
       )}
 
+      {roomSetup && meetingMembers && (
+        <MeetingVoices members={meetingMembers} enabled={config?.tts?.provider === "system"}
+          onClose={() => setRoomSetup(false)}
+          onOther={() => { setRoomSetup(false); setVoiceSetupOpen(true); }}
+          onStart={() => { setRoomSetup(false); onStart("turns"); startTurns?.(); }} />
+      )}
       {voiceSetupOpen && setupBot && (
         <VoiceSetupDialog
           bot={setupBot}
@@ -505,28 +549,39 @@ export function CallOverlay({ bot }: { bot: Bot }) {
   const media = useLiveMedia();
   const onLiveCall = media.botId === bot.id && isLiveCallRunning(media.phase);
   if (!active || onLiveCall) return null;
+  // A new conversation is a new call's worth of history: switching conversations hangs up.
   return (
-    <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-6 bg-app/95 backdrop-blur-sm">
-      <Call key="turns" bot={bot} />
-    </div>
+    <TurnsCallGuard name={bot.name} key={turnsCallKey(bot.id, bot.threadId)} id={bot.id} threadId={bot.threadId} messages={visibleMessages(bot)}>
+      <Call bot={bot} />
+    </TurnsCallGuard>
   );
 }
+
+const isSpokenReply = (message: Message): message is Message & { text: string } =>
+  message.role === "bot" && message.kind === "text" && Boolean(message.text?.trim());
 
 function Call({ bot }: { bot: Bot }) {
   const config = useStoreSelector((state) => state.config);
   const dispatch = useStoreDispatch();
   // One bridge for the whole call: a voice change mid-call must not stop or hear through another.
-  const [bridge] = useState(() => speechBridge(config));
+  const [nativeDirect] = useState(() => globalThis.window?.ogb?.roomSpeech);
+  const [bridge] = useState(() => nativeDirect ? undefined : speechBridge(config));
+  /** The native direct mode reads a whole reply once it is saved; every other call reads it as it is written. */
+  const [voice] = useState(() => nativeDirect ? null : new TurnsCallVoice(
+    speaker, () => voiceOptions.current, () => alive.current && currentCall() === bot.id, () => settle.current(),
+  ));
   const speech = useSpeech();
-  const initialPhase: Phase = bot.busy ? "working" : "listening";
+  const initialPhase: Phase = bot.busy && !nativeDirect ? "working" : "listening";
   const [phase, setPhase] = useState<Phase>(initialPhase);
   const [heard, setHeard] = useState("");
   const [note, setNote] = useState<string | null>(null);
-  // The × hides this note's words only; "Try microphone" stays, since the call has stopped listening.
-  const [dismissedNote, setDismissedNote] = useState<string | null>(null);
-  const pushToTalk = usePushToTalk(bot.id, bridge, phase === "listening", () => {
+  const [noteFix, setNoteFix] = useState<{ note: string; key: KeyId } | null>(null);
+  const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
+  const pushToTalk = usePushToTalk(bot.id, bridge, phase === "listening" && !muted, () => {
     setNote(t("call.turns.pushToTalkFailed"));
   });
+  const level = useCallLevel(bridge, heard, phase === "listening" && !muted);
 
   const messages = visibleMessages(bot);
   const approval = pendingApprovals(messages)[0];
@@ -563,6 +618,11 @@ function Call({ bot }: { bot: Bot }) {
     if (alive.current) setPhase(next);
   }, []);
 
+  const endpointMs = useRef(callPauseMs(config?.tts?.callPauseMs));
+  endpointMs.current = callPauseMs(config?.tts?.callPauseMs);
+
+  // A pending conversation switch is a conversation change: hold the native microphone until it lands or fails.
+  useRoomSpeech(nativeDirect, bot.id, bot.threadId, phase === "listening" && !muted && !bot.switchingTo, endpointMs, setNote, dispatch, true);
   const hush = useCallback(() => {
     void bridge?.speechStop();
   }, [bridge]);
@@ -572,15 +632,38 @@ function Call({ bot }: { bot: Bot }) {
     move("listening");
     setHeard("");
     setNote(null);
-    void bridge?.speechStart({ endpointMs: CALL_ENDPOINT_MS }).catch(() => {
+    if (mutedRef.current) return;
+    void bridge?.speechStart({ endpointMs: endpointMs.current }).catch(() => {
       if (alive.current && currentCall() === bot.id) {
         setNote(t("call.turns.micFailed"));
       }
     });
   }, [bridge, bot.id, move]);
 
-  const playbackRate = useRef(bot.voicePlaybackRate ?? config?.tts?.playbackRate ?? 1);
-  playbackRate.current = bot.voicePlaybackRate ?? config?.tts?.playbackRate ?? 1;
+  const voiceOptions = useRef({ botId: bot.id, voiceId: bot.voice, playbackRate: 1 });
+  voiceOptions.current = { botId: bot.id, voiceId: bot.voice, playbackRate: bot.voicePlaybackRate ?? config?.tts?.playbackRate ?? 1 };
+  const busy = useRef(bot.busy);
+  busy.current = bot.busy;
+  const [askTurn, setAskTurn] = useState(0);
+  const settle = useRef(() => {});
+  settle.current = () => {
+    if (!voice || !alive.current || currentCall() !== bot.id) return;
+    const asking = askedApproval.current;
+    const toAsk = Boolean((approval && approval.requestId !== asking?.requestId) || (question && question.card?.requestId !== askedQuestion.current?.requestId));
+    if (toAsk && !voice.speaking) setAskTurn((turn) => turn + 1);
+    const next = turnsPhase(phaseRef.current, {
+      speaking: voice.speaking,
+      writing: voice.writing,
+      busy: Boolean(bot.busy || asking?.submitted),
+      toAsk,
+      asked: Boolean((asking && !asking.submitted) || askedQuestion.current),
+    });
+    if (next === phaseRef.current) return;
+    const readingAnotherMessage = next === "listening" && speaker.isSpeaking();
+    if (next === "listening" && !readingAnotherMessage) return listen();
+    move(readingAnotherMessage ? "working" : next);
+    hush();
+  };
   const say = useCallback(
     async (text: string) => {
       if (!alive.current || currentCall() !== bot.id) return false;
@@ -589,29 +672,41 @@ function Call({ bot }: { bot: Bot }) {
       // mic.
       move("speaking");
       hush();
-      await speaker.speak(text, { botId: bot.id, voiceId: bot.voice, playbackRate: playbackRate.current });
+      await speaker.speak(text, voiceOptions.current);
       return alive.current && currentCall() === bot.id && sayGeneration.current === mine;
     },
-    [bot.id, bot.voice, hush, move],
+    [bot.id, hush, move],
   );
 
   const sayThenListen = useCallback(
     async (text: string) => {
+      if (voice) return voice.prompt(text);
       const stillMine = await say(text);
       if (stillMine && phaseRef.current === "speaking") listen();
     },
-    [listen, say],
+    [listen, say, voice],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
       sayGeneration.current += 1;
-      // StrictMode remounts effects once in development; a microtask tells that probe from real navigation.
-      deferCallCleanup(bot.id, () => alive.current);
+      voice?.end();
     };
-  }, [bot.id]);
+  }, [bot.id, voice]);
+
+  useEffect(() => {
+    if (!voice) return;
+    const read = () => {
+      voice.streamed(liveReplies(bot.threadId), liveRepliesLost(bot.threadId));
+      if (!busy.current) voice.turnOver();
+    };
+    const offReplies = onLiveReplies(bot.threadId, read);
+    const offStop = onStopPressed((threadId) => { if (threadId === bot.threadId) voice.stopTurn(liveReplies(threadId)); });
+    read();
+    return () => { offReplies(); offStop(); };
+  }, [bot.threadId, voice]);
 
   useEffect(() => {
     if (!bridge) return;
@@ -695,9 +790,10 @@ function Call({ bot }: { bot: Bot }) {
         return;
       }
       if (code === 1) {
-        setNote(
-          message ?? t(callSpeechEndNote(reason)),
-        );
+        const said = message ?? t(callSpeechEndNote(reason));
+        const key = callSpeechEndFix(reason);
+        setNote(said);
+        setNoteFix(key && { note: said, key });
         return;
       }
       if (phaseRef.current === "listening") listen();
@@ -722,18 +818,35 @@ function Call({ bot }: { bot: Bot }) {
     if (askedQuestion.current && question?.card?.requestId !== askedQuestion.current.requestId) {
       askedQuestion.current = null;
     }
-    if (!approval && !question && bot.busy && phaseRef.current === "listening") {
+    if (!nativeDirect && !approval && !question && bot.busy && phaseRef.current === "listening") {
       move("working");
       hush();
     }
     if (resumeAfterRoutine && !approval && !question && !bot.busy) {
-      listen();
+      if (voice) settle.current();
+      else listen();
       return;
     }
     // Nothing may reopen capture or narrate new work while the server is
     // durably settling this exact decision.
     if (askedApproval.current?.submitted) return;
-    if (approval && askedApproval.current?.requestId !== approval.requestId && phase !== "speaking") {
+    if (voice) {
+      const news = newSince(messages, spokenIds.current);
+      const newest = news.findLast(isSpokenReply);
+      voice.together(() => {
+        for (const message of news) {
+          spokenIds.current.add(message.id);
+          if (message.role === "bot" && message.kind === "text") {
+            const current = message === newest || (message.turnId !== undefined && message.turnId === newest?.turnId);
+            voice.message({ ...message, text: current ? message.text ?? "" : "" });
+          } else if (message.kind === "activity" && message.tool) {
+            if (isStoppedTurnName(message.tool.name)) voice.stopTurn(liveReplies(bot.threadId), message.turnId);
+            else if (message.tool.spoken && phaseRef.current !== "listening") voice.line(message.tool.spoken, message.turnId);
+          }
+        }
+      });
+    }
+    if (approval && askedApproval.current?.requestId !== approval.requestId && phaseRef.current !== "speaking") {
       askedApproval.current = {
         requestId: approval.requestId,
         routine: isRoutineApproval(approval),
@@ -750,7 +863,7 @@ function Call({ bot }: { bot: Bot }) {
     if (
       question?.card?.requestId &&
       askedQuestion.current?.requestId !== question.card.requestId &&
-      phase !== "speaking"
+      phaseRef.current !== "speaking"
     ) {
       askedQuestion.current = { requestId: question.card.requestId, messageId: question.id };
       spokenIds.current.add(question.id);
@@ -761,9 +874,10 @@ function Call({ bot }: { bot: Bot }) {
       void sayThenListen(`${bot.name} asks: ${detail}${/[.!?]$/.test(detail) ? "" : "."}${choices}`);
       return;
     }
-    const fresh = messages.filter((m) => !spokenIds.current.has(m.id));
+    if (voice) return;
+    const fresh = newSince(messages, spokenIds.current);
     if (!fresh.length) return;
-    const reply = [...fresh].reverse().find((m) => m.role === "bot" && m.kind === "text" && m.text?.trim());
+    const reply = fresh.findLast(isSpokenReply);
     const chip = [...fresh].reverse().find((m) => m.kind === "activity" && m.tool?.spoken);
     for (const m of fresh) spokenIds.current.add(m.id);
 
@@ -774,123 +888,87 @@ function Call({ bot }: { bot: Bot }) {
         if (stillMine && phaseRef.current === "speaking") move("working");
       });
     }
-  }, [messages, approval, question, phase, bot.busy, bot.name, hush, listen, move, say, sayThenListen]);
+  }, [messages, approval, question, phase, askTurn, nativeDirect, bot.busy, bot.name, bot.threadId, hush, listen, move, say, sayThenListen, voice]);
 
   useEffect(() => {
-    if (bot.busy) {
-      // An open approval keeps the mic live for yes/no; every other busy phase is half-duplex and must close capture.
-      if (phaseRef.current !== "speaking" && !askedApproval.current && !askedQuestion.current) {
-        move("working");
-        hush();
-      }
-    } else if (
-      phaseRef.current === "working" &&
-      !askedApproval.current &&
-      !askedQuestion.current &&
-      !speaker.isSpeaking()
-    ) {
-      listen();
-    }
-  }, [bot.busy, hush, listen, move]);
+    if (!voice) return;
+    if (!bot.busy) voice.turnOver();
+  }, [voice, bot.busy]);
+  useEffect(() => settle.current(), [bot.busy, speech.status]);
+
+  const stopReading = useCallback(() => {
+    sayGeneration.current += 1;
+    speaker.stop();
+    if (!voice) return listen();
+    voice.silence(!busy.current);
+    settle.current();
+  }, [listen, voice]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      const key = callKey(e);
+      if (key === "hang-up") {
         e.preventDefault();
         endCall(bot.id);
-      } else if (e.code === "Space" && speaker.isSpeaking()) {
+      } else if (key === "stop-reading" && (speaker.isSpeaking() || voice?.speaking || (voice?.writing && !busy.current))) {
         e.preventDefault();
-        sayGeneration.current += 1;
-        speaker.stop();
-        listen();
+        stopReading();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [bot.id, listen]);
+  }, [bot.id, stopReading, voice]);
+
+  const toggleMute = () => {
+    const next = !mutedRef.current;
+    mutedRef.current = next;
+    setMuted(next);
+    if (next) {
+      hush();
+      setHeard("");
+    } else if (phaseRef.current === "listening") {
+      listen();
+    }
+  };
 
   const mascotState =
     phase === "listening" ? "listening" : phase === "speaking" ? "sending" : phase === "sending" ? "thinking" : "working";
   const status =
     phase === "listening"
-      ? pushToTalk
-        ? t("call.turns.pushToTalk")
-        : t("call.turns.listening")
+      ? muted
+        ? t("call.turns.muted")
+        : pushToTalk
+          ? t("call.turns.pushToTalk")
+          : t("call.turns.listening")
       : phase === "sending"
         ? t("call.turns.oneMoment")
         : phase === "speaking"
-          ? bot.name
+          ? t("call.turns.speaking")
           : t("chat.activity.working");
+  const prompt = muted ? "" : pushToTalk ? t("call.turns.releaseToSend", { keys: pushToTalkKeys() }) : t("call.turns.saySomething");
+  const words = phase === "listening" ? heard || prompt : speech.caption ?? "";
 
   return (
-    <>
-      <button
-        onClick={() => endCall(bot.id)}
-        aria-label={t("call.live.hangUp")}
-        className="absolute right-5 top-5 rounded-md p-2 text-ink-secondary hover:bg-raised hover:text-ink"
-      >
-        <X size={18} />
-      </button>
-
-      <BotAvatar bot={bot} state={mascotState} size={220} animated trackPointer />
-
-      <div className="flex flex-col items-center gap-1.5 text-center">
-        <div className="text-[20px] font-medium text-ink">{bot.name}</div>
-        <div className="flex items-center gap-2 text-[14px] text-ink-secondary">
-          {(phase === "working" || phase === "sending") && <Loader2 size={13} className="animate-spin" />}
-          {status}
-        </div>
-      </div>
-
-      <div className="min-h-[3.5rem] max-w-[560px] px-6 text-center text-[15px] leading-relaxed text-ink">
-        {phase === "listening" ? (
-          heard || (
-            <span className="text-ink-secondary">
-              {pushToTalk ? t("call.turns.releaseToSend", { keys: pushToTalkKeys() }) : t("call.turns.saySomething")}
-            </span>
-          )
-        ) : (
-          speech.caption
-        )}
-      </div>
-
-      {note && (
-        <div className="flex max-w-[460px] flex-col items-center gap-2 text-center text-[13px] text-warning">
-          {note !== dismissedNote && <span className="flex items-start gap-1.5"><span className="min-w-0 break-words">{note}</span><DismissWarning onDismiss={() => setDismissedNote(note)} /></span>}
-          <button
-            onClick={listen}
-            className="rounded-full border border-warning/40 px-3 py-1.5 text-[12px] hover:bg-warning/10"
-          >
-            {t("call.turns.tryMicrophone")}
-          </button>
-        </div>
-      )}
-      {speech.error && <div className="max-w-[420px] text-center text-[13px] text-danger">{speech.error}</div>}
-
-      <div className="flex items-center gap-3">
-        {speaker.isSpeaking() && (
-          <button
-            onClick={() => {
-              sayGeneration.current += 1;
-              speaker.stop();
-              listen();
-            }}
-            className="rounded-full border border-hairline/50 px-4 py-2 text-[14px] text-ink hover:bg-raised"
-          >
-            {t("call.turns.interrupt")}
-          </button>
-        )}
-        <button
-          onClick={() => endCall(bot.id)}
-          className="flex items-center gap-2 rounded-full bg-danger px-5 py-2.5 text-[14px] font-medium text-white hover:brightness-110"
-        >
-          <PhoneOff size={16} /> {t("call.live.hangUp")}
-        </button>
-      </div>
-
-      <div className="text-[12px] text-ink-tertiary">
-        {t("call.turns.keysHint", { keys: pushToTalkKeys() })}
-      </div>
-    </>
+    <TurnsCallBar
+      callId={bot.id}
+      label={t("call.turns.with", { name: bot.name })}
+      keysHint={nativeDirect ? t("call.live.hangUp") : t("call.turns.keysHint", { keys: pushToTalkKeys() })}
+      avatar={<BotAvatar bot={bot} state={mascotState} size={24} />}
+      name={bot.name}
+      phase={phase}
+      status={status}
+      words={words}
+      wordsQuiet={phase === "listening" && !heard}
+      level={level}
+      muted={muted}
+      reading={speaker.isSpeaking()}
+      note={note}
+      noteFix={noteFix?.note === note ? noteFix.key : null}
+      error={speech.error}
+      onMute={toggleMute}
+      onEnd={() => endCall(bot.id)}
+      onStopReading={stopReading}
+      onRetry={listen}
+    />
   );
 }

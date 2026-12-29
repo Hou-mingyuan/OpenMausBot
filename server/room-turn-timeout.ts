@@ -115,6 +115,7 @@ export class RoomTurnDeadline {
   observe(e: RuntimeEvent): void {
     const at = this.discountSleep();
     if (ROOM_TURN_PROGRESS.has(e.type)) this.progressed(at);
+    if ((e.type === "request.opened" || e.type === "request.resolved") && e.blocking === false) return;
     if (e.type === "request.opened" || e.type === "turn.wait_started") this.waiting(true, at);
     else if (e.type === "request.resolved" || e.type === "turn.wait_ended") this.waiting(false, at);
     else if ((e.type === "item.started" || e.type === "item.completed") && e.itemType === "tool" && e.itemId) {
@@ -175,7 +176,8 @@ export class RoomTurnDeadline {
     if (this.stopLooking === null) return at;
     const gapMs = at - this.lookedAt;
     this.lookedAt = at;
-    if (gapMs <= SUSPENDED_LOOKS * ROOM_TURN_CLOCK_LOOK_MS) return at;
+    if (gapMs >= 0 && gapMs <= SUSPENDED_LOOKS * ROOM_TURN_CLOCK_LOOK_MS) return at;
+    // A backwards wall-clock correction moves both anchors too, preserving the idle time already observed.
     this.progressAt = Math.min(at, this.progressAt + gapMs);
     if (this.openWaits > 0) this.heldAt = Math.min(at, this.heldAt + gapMs);
     return at;

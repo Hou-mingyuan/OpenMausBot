@@ -17,10 +17,13 @@ import { avatarCropRadius, botAvatarProfile, clampAvatarFocus, clampAvatarZoom, 
 import { MASCOT_BODIES, botMascotBody } from "../../shared/mascot-bodies";
 import { isCarvedBody, type BotBodyId } from "../../shared/bot-body";
 import { engineBody } from "../../shared/object-bodies";
+import { isWinkfoldBody } from "../../shared/winkfold-bodies";
 import { useFestivalDress, wornBody } from "@/lib/festival-dress";
 import { t } from "@/lib/i18n";
+import { smallPictureSrc } from "@/lib/small-picture";
 import { CarvedAvatar, vivid } from "./CarvedAvatar";
 import { ObjectAvatar } from "./ObjectAvatar";
+import { WinkfoldAvatar } from "./WinkfoldAvatar";
 import { steelBodyImage } from "@/lib/steel-body";
 
 export const EYE_SCALE = 1.12;
@@ -89,7 +92,7 @@ export type MausAvatarProps = {
   faceColor?: MascotFaceColor | null;
   /** A custom `#rrggbb` body colour; it wins over `color` for the body only. */
   bodyColor?: string | null;
-  /** The finish (matte, metallic or fluffy fur) of a body the engine draws (the shapes and objects); the cursor and festival bodies stay flat. */
+  /** The finish (matte, metallic or fluffy fur) of a body the engine draws (the shapes and objects); festival bodies stay flat. A flat cursor keeps its gradient renderer, and a finish moves it onto the engine. */
   material?: MascotMaterial | null;
   /** Whose face this is; a decorative mascot has none. */
   kind?: AvatarKind;
@@ -116,13 +119,16 @@ function MausAvatarComponent(props: MausAvatarProps, ref: React.Ref<MausAvatarHa
       />
     );
   }
+  if (isWinkfoldBody(bodyId)) return <WinkfoldAvatar body={bodyId} size={size} animated={animated} label={label} kind={kind} />;
   const definition = engineBody(bodyId);
-  if (definition) {
+  const material = mascotMaterialSchema.safeParse(props.material).data;
+  const flatCursor = bodyId === "cursor" && !material;
+  if (definition && !flatCursor) {
     return (
       <ObjectAvatar
         definition={definition}
         fill={customFill(props.bodyColor) ?? vivid(MAUS_COLORS[color] ?? MAUS_COLORS.green)}
-        material={mascotMaterialSchema.safeParse(props.material).data}
+        material={material}
         faceColor={props.faceColor}
         size={size}
         state={state}
@@ -267,7 +273,7 @@ export function BotAvatar({ bot, size = 44, label, readable = false, ...mascotPr
   if (outcome !== "flatImage") {
     return (
       <MausAvatar
-        bodyId={wornBody(bot.mascotBody, bot.color, festival)}
+        bodyId={wornBody(bot.mascotBody, bot.color, festival) ?? "cursor"}
         {...mascotProps}
         color={bot.color}
         faceColor={bot.mascotFaceColor}
@@ -290,11 +296,11 @@ export function BotAvatar({ bot, size = 44, label, readable = false, ...mascotPr
     <span
       {...avatarMarks("bot", "picture")}
       data-bot-state={mascotProps.state ?? "idle"}
-      className="relative block shrink-0 overflow-hidden bg-raised"
+      className="relative block shrink-0 overflow-hidden"
       style={{ width: size, height: size, borderRadius: radius }}
     >
       <img
-        src={profile.avatarUrl}
+        src={profile.avatarUrl && smallPictureSrc(profile.avatarUrl, size * zoom)}
         alt={label ?? (bot.name ? t("avatar.alt", { name: bot.name }) : t("avatar.altFallback"))}
         width={size}
         height={size}
@@ -332,7 +338,7 @@ export function InitialsAvatar({
   // A picture that is gone (a restored backup carries the address, not the file) falls back to the initials.
   const [failed, setFailed] = useState<string | null>(null);
   if (avatarUrl && failed !== avatarUrl) {
-    return <img {...avatarMarks("person", "picture")} src={avatarUrl} alt="" onError={() => setFailed(avatarUrl)} className={cn("shrink-0 rounded-full object-cover", className)} style={{ width: size, height: size }} />;
+    return <img {...avatarMarks("person", "picture")} src={smallPictureSrc(avatarUrl, size)} alt="" onError={() => setFailed(avatarUrl)} className={cn("shrink-0 rounded-full object-cover", className)} style={{ width: size, height: size }} />;
   }
   return (
     <div

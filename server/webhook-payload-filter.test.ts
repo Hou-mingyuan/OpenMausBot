@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import { callTool, type ToolCallContext } from "./drivers/agents-call.ts";
 import { fullInputSchema } from "./drivers/agents-catalog.ts";
 import { parseTriggerRequest } from "./trigger-tools.ts";
-import { unmatchedPayloadField, WebhookManager, type WebhookManagerOptions } from "./webhooks.ts";
+import { unmatchedPayloadField } from "./webhook-payload.ts";
+import { WebhookManager, type WebhookManagerOptions } from "./webhooks.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -131,7 +132,7 @@ describe("webhook_payload_filter in the tool schema", () => {
     const schema = fullInputSchema("trigger") as { properties: Record<string, { type: unknown; description: string }> };
     const field = schema.properties.webhook_payload_filter!;
     expect(field.type).toBe("object");
-    expect(field.description).toContain("{} in an update removes it");
+    expect(field.description).toContain("{} clears");
     expect(field.description).not.toMatch(/\bnull\b/);
   });
 });

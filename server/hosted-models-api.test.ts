@@ -196,8 +196,10 @@ describe("hosted model policy in the full runtime", () => {
     const current = await bots();
     const stale = current.find((bot) => bot.id === primary.id)!;
     expect(stale.modelSelection).toEqual({ instanceId: "claude", model: INITIAL.anthropic[0] });
+    // The bot's main thread shows as Main on the wire until a person names it.
+    const main = (stale as { mainThreadId?: string }).mainThreadId;
     expect(stale.tasks.map((task) => ({ threadId: task.threadId, title: task.title })))
-      .toEqual(beforeTasks.map((task) => ({ threadId: task.threadId, title: task.title })));
+      .toEqual(beforeTasks.map((task) => ({ threadId: task.threadId, title: task.threadId === main ? "Main" : task.title })));
     expect(stale.tasks.find((task) => task.threadId === primary.threadId)!.modelSelection)
       .toEqual({ instanceId: "claude", model: INITIAL.anthropic[1] });
     expect(stale.tasks.find((task) => task.title === "Revoked OpenAI task")!.modelSelection)
@@ -299,7 +301,7 @@ describe("hosted model policy in the full runtime", () => {
       const denied = await api(method, path, body);
       expect(denied.status, `${method} ${path}: ${JSON.stringify(denied.body)}`).toBe(403);
     }
-    expect(await bots()).toEqual(before);
+    expect(await bots()).toEqual(before.map((bot) => ({ ...bot, asOf: expect.any(String) })));
     expect(readFileSync(join(fixture!.info.dataDir, "config.json"), "utf8")).toBe(configBefore);
     const selected = { instanceId: "codex", model: INITIAL.openai[1] };
     expect((await api("PUT", "/api/config", { defaultModelSelection: selected })).status).toBe(200);
@@ -351,7 +353,7 @@ describe("hosted model policy in the full runtime", () => {
     validTask.lastInstanceId = "codex";
     writeRegistry(fixture!.info.dataDir, { bots: persisted });
     await restart(changed);
-    expect(await bots()).toEqual(first);
+    expect(await bots()).toEqual(first.map((bot) => ({ ...bot, asOf: expect.any(String) })));
     const restarted = readRegistry(fixture!.info.dataDir).bots as SavedBot[];
     expect(restarted.find((bot) => bot.id === ids["Valid choice"])!.tasks[0]).toMatchObject({
       resumeCursors: { codex: "synthetic-current-managed-session" }, lastInstanceId: "codex",

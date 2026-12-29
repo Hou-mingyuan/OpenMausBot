@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { refusalFor } from "../host/bot-access-gate.ts";
 import { approvalModeFor, approvalModeWidens, isApprovalMode, type ApprovalMode } from "../../shared/approval-mode.ts";
 import { threadLinkUrl } from "../../shared/thread-link.ts";
 import type { TaskResponse, WireBot, WireTask } from "../../shared/wire.ts";
@@ -8,6 +10,7 @@ import type { Handoffs } from "../delta-context.ts";
 import type { hostedModelPolicy } from "../hosted-models.ts";
 import type { PhoneSecretSubmissionRegistry } from "../phone-secret.ts";
 import { ownerOrAdmin, type RequestAuth } from "../request-auth.ts";
+import { taskCreationKey } from "../send-idempotency.ts";
 import type { RoutineManager } from "../routines.ts";
 import type { SkillReview } from "../skill-review.ts";
 import type { ThreadTitleGate } from "../host/thread-titles.ts";
@@ -20,18 +23,23 @@ import type { MessagePage } from "./channels.ts";
 import { bulkDeleteThreadIds, outsideClosedScope, type BulkDeleteRefusal } from "./bulk-delete.ts";
 import { FORK_BUSY, FORK_NO_TEXT, parseForkRequest } from "./fork-request.ts";
 import { PASS, type RouteHandler } from "./table.ts";
+import { readMessage } from "../message-db.ts";
 import { madeThread, sawThread } from "../thread-presence.ts";
 import { refusalBody, userError } from "../user-errors.ts";
+import type { PreparedThreads } from "../prepared-threads.ts";
+import { sideActor, type SideConversations } from "../side-conversations.ts";
 import type { ServerErrorBody } from "../../shared/server-text.ts";
 import { readThreadNotifications, type NotificationListed } from "./notifications.ts";
 
 type HostedModels = NonNullable<ReturnType<typeof hostedModelPolicy>>;
 
 export interface TaskRouteDeps {
+  mayEditFolders(auth: RequestAuth, botId: string): boolean;
   store: Pick<Store,
     | "bot" | "bots" | "taskByThread" | "project" | "projectBotForTask" | "patchTask" | "patchProject" | "tasks"
     | "switchTaskModel" | "switchTask" | "retitleTask" | "taskTitleChanges" | "reorderProjects" | "refreshTaskPermissions" | "messagesTail"
-    | "messagesFor" | "deleteTasks" | "deleteProject" | "createTask" | "forkTask" | "createProject">;
+    | "deleteTasks" | "deleteProject" | "createTask" | "forkTask" | "createProject" | "appendMessage">;
+  sideConversations: Pick<SideConversations, "get" | "drop">;
   /** On a Cloud home only the owner changes how a bot asks for approval. */
   cloudHome: boolean;
   /** The desktop app owns this server, so a loopback caller is its owner. */
@@ -55,6 +63,8 @@ export interface TaskRouteDeps {
   sharedWorkspaceFullAccessEnabled(): boolean;
   supportsApprovalMode(selection: ModelSelection, mode: ApprovalMode): boolean;
   threadBusy(botId: string, threadId: string): boolean;
+  /** Conversations a blank chat makes ahead of its first message, when this server starts engines ahead at all. */
+  prepared?: { threads: Pick<PreparedThreads, "add" | "land" | "has" | "discard">; allowed(): boolean };
   broadcast(payload: Record<string, unknown>): void;
   notificationListed: NotificationListed;
   publicBot(bot: BotRecord): WireBot;
@@ -75,10 +85,13 @@ export interface TaskRouteDeps {
   revokeInternalCapabilitiesForThread(threadId: string): void;
   stagedSkillCleanupsForThread(threadId: string): Array<{ botId: string; stagedId: string }>;
   rejectDeletedThreadSkillStages(cleanups: Array<{ botId: string; stagedId: string }>): void;
+  prepareArchiveRead?(auth: RequestAuth, threadId: string): import("../host/archive-read.ts").ArchiveCommit | undefined;
   /** A person opened this conversation (a Team Cloud's Needs you lines for them there are done). */
   threadRead?(auth: RequestAuth, threadId: string): void;
   /** The model, and level where it is not the bot's, of a thread a person opens on `bot` (host/own-threads.ts). */
   newThreadStart(bot: BotRecord): { modelSelection?: ModelSelection; approvalMode?: NewThreadLevel };
+  /** A person opened a conversation of their own: a new team bot greets its maker there, once. */
+  greetMaker?(auth: RequestAuth, botId: string, threadId: string): void;
   /** A conversation's model changed (host/no-terminal.ts); `routinesFollow`: the bot's own model changed with it. */
   modelSwitched?(botId: string, threadId: string, before: ModelSelection, after: ModelSelection, routinesFollow: boolean): void;
 }
@@ -90,7 +103,7 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
     directTurnGenerationByThread, actorKey, cloudOwnerSession, cloudThreadRefusal, sharedWorkspaceFullAccessEnabled,
     supportsApprovalMode, threadBusy, broadcast, notificationListed, publicBot, wireBot, wireTask, pageSize, messagePage, checkedModelSelection,
     checkedTaskModelSwitch, threadTitleGate, generateThreadTitle, settleDirectFollowup, clearTurnDigestState,
-    revokeInternalCapabilitiesForThread, stagedSkillCleanupsForThread, rejectDeletedThreadSkillStages,
+    revokeInternalCapabilitiesForThread, stagedSkillCleanupsForThread, rejectDeletedThreadSkillStages, sideConversations,
   } = deps;
   const CLOUD_HOME = deps.cloudHome;
   const DESKTOP_MANAGED = deps.desktopManaged;
@@ -142,14 +155,17 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/projects(?:\/([\w-]+))?$/);
     if (m && ((method === "POST" && !m[2]) || (method === "PATCH" && m[2]) || (method === "DELETE" && m[2]))) {
+      const body = method === "DELETE" ? undefined : await readBody(req);
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
+      if (!deps.mayEditFolders(auth, bot.id)) {
+        return json(res, 403, refusalFor(bot.name, "edit"));
+      }
       if (m[2] && !store.project(bot.id, m[2])) return json(res, 404, { error: "no such folder" });
       if (method === "DELETE") {
         const updated = store.deleteProject(bot.id, m[2]!);
         return json(res, 200, { bot: publicBot(updated!) });
       }
-      const body = await readBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "body must be a JSON object" });
       if (Object.keys(body).some((key) => key !== "name" && key !== "emoji")) {
         return json(res, 400, { error: "unsupported folder setting" });
@@ -179,29 +195,44 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
       const notYours = cloudThreadRefusal(auth, m[2]);
       if (notYours) return json(res, 403, { error: notYours });
       if (threadBusy(bot.id, m[2])) return json(res, 409, FORK_BUSY);
-      const task = store.forkTask(bot.id, m[2], fork.messageId, fork.branchLeafId);
-      if (!task) return json(res, 404, fork.messageId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation" });
+      const side = fork.side === undefined ? null : sideConversations.get(fork.side, { botId: bot.id, threadId: m[2], actor: sideActor(auth, actorKey) });
+      if (fork.side !== undefined && !side) return json(res, 404, userError("serverError.sideQuestion.ended"));
+      const anchorId = side?.anchorId ?? fork.messageId;
+      const task = store.forkTask(bot.id, m[2], anchorId, fork.branchLeafId);
+      if (!task) return json(res, 404, anchorId === undefined ? FORK_NO_TEXT : { error: "no such completed message in this conversation" });
+      if (side) {
+        // A side conversation becomes the fork's newest turns; a fork left half-written is removed, so a retry starts clean.
+        try {
+          for (const turn of side.turns) store.appendMessage(task.threadId, { role: turn.role, kind: "text", text: turn.text });
+        } catch (error) {
+          store.deleteTasks(bot.id, [task.threadId]);
+          throw error;
+        }
+        sideConversations.drop(side.id, side);
+      }
       if (auth.kind === "session") threadStarters.set(task.threadId, actorKey(auth));
       return json(res, 201, { bot: publicBot(store.bot(bot.id)!), task: wireTask(task, store.bot(bot.id)!.modelSelection) } satisfies TaskResponse);
     }
 
+    m = path.match(/^\/api\/bots\/([\w-]+)\/prepared-tasks\/([\w-]+)$/);
+    if (m && method === "DELETE") return json(res, 200, { discarded: deps.prepared?.threads.discard(m[1], m[2]) ?? false });
     m = path.match(/^\/api\/bots\/([\w-]+)\/tasks$/);
     if (m && method === "POST") {
       const body = await readBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) return json(res, 400, { error: "body must be a JSON object" });
+      if (body.prepare !== undefined && (body.prepare !== true || body.select !== false || body.cwd !== undefined || body.approvalMode !== undefined)) {
+        return json(res, 400, { error: "prepare takes select false and no cwd or approvalMode" });
+      }
+      if (body.prepare === true && !deps.prepared?.allowed()) return json(res, 200, { prepared: null });
       if (body.select !== undefined && typeof body.select !== "boolean") return json(res, 400, { error: "select must be a boolean" });
+      if (body.quiet !== undefined && body.quiet !== true) return json(res, 400, { error: "quiet must be true when given" });
+      if (body.requireSavedModel !== undefined && typeof body.requireSavedModel !== "boolean") return json(res, 400, { error: "requireSavedModel must be a boolean" });
+      const refusesFallback = body.requireSavedModel === true || body.replacementModelSelection !== undefined;
       const bot = store.bot(m[1]);
       if (!bot) return json(res, 404, { error: "no such bot" });
-      let cwd: string | undefined;
-      if (body.cwd !== undefined) {
-        // Choosing where its file tools run takes the same authority as editing the bot's folder.
-        if (!auth.scopes.includes("admin")) {
-          return json(res, 403, { error: "Choosing a working folder requires the admin scope" });
-        }
-        const checked = validateBotCwd(body.cwd);
-        if (!checked.ok) return json(res, 400, { error: checked.error });
-        if (!checked.cwd) return json(res, 400, { error: "Choose an existing working folder, or omit cwd to use the bot's default" });
-        cwd = checked.cwd;
+      // Choosing where its file tools run takes the same authority as editing the bot's folder.
+      if (body.cwd !== undefined && !auth.scopes.includes("admin")) {
+        return json(res, 403, { error: "Choosing a working folder requires the admin scope" });
       }
       if (body.approvalMode !== undefined && body.approvalMode !== "ask" && body.approvalMode !== "full") {
         return json(res, 400, { error: "new task approvalMode must be ask or full" });
@@ -215,17 +246,75 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
       if (phoneSecretSubmissions.hasBot(bot.id)) {
         return json(res, 409, { error: "this bot is securely saving a credential — try again when it finishes" });
       }
+      const creationKey = taskCreationKey(body.sendId, bot.id, auth, actorKey);
+      if (body.prepare === true && !creationKey) return json(res, 400, { error: "prepare needs a sendId" });
+      let key = creationKey, existing = creationKey && store.tasks(bot.id).find(task => task.creationKey === creationKey);
+      // A conversation made ahead serves only a blank chat in the same folder. One moved to another folder meanwhile gets
+      // a fresh conversation there, and the one made ahead goes.
+      if (existing && deps.prepared?.threads.has(existing.threadId) && (existing.projectId !== body.projectId || body.cwd !== undefined)) {
+        deps.prepared.threads.discard(bot.id, existing.threadId);
+        if (store.taskByThread(bot.id, existing.threadId)) key = undefined;
+        existing = undefined;
+      }
+      let replacement: ModelSelection | undefined;
+      const validateStart = (selection: ModelSelection | undefined) => {
+        const inherited = selection === undefined ? bot.modelSelection : selection;
+        const hasSelection = inherited?.instanceId || inherited?.model || inherited?.variant !== undefined || inherited?.effort !== undefined;
+        const checked = hasSelection ? checkedModelSelection(inherited) : undefined;
+        if (!checked || checked.ok || body.replacementModelSelection === undefined || body.prepare === true) return checked;
+        if (bot.approvalGrant) return { ok: false as const, status: 409, error: "the bot's approval mode is still being confirmed" };
+        const picked = checkedModelSelection(body.replacementModelSelection);
+        if (picked.ok) replacement = picked.selection;
+        return picked;
+      };
+      if (existing) {
+        const refusal = cloudThreadRefusal(auth, existing.threadId);
+        if (refusal) return json(res, 403, { error: refusal });
+        if (body.prepare === true) return json(res, 200, { prepared: deps.prepared?.threads.has(existing.threadId) ? existing.threadId : null });
+        if (refusesFallback && deps.prepared?.threads.has(existing.threadId)) {
+          const checked = validateStart(existing.modelSelection);
+          if (checked && !checked.ok) return json(res, checked.status, refusalBody(checked));
+          if (replacement) {
+            deps.prepared.threads.discard(bot.id, existing.threadId);
+            if (store.taskByThread(bot.id, existing.threadId)) {
+              deps.prepared.threads.add(bot.id, existing.threadId);
+              return json(res, 409, { error: "The prepared conversation is no longer blank" });
+            }
+            existing = undefined;
+          }
+        }
+      }
+      if (existing) {
+        // The blank chat that made it ahead now sends into it: it opens as the new conversation.
+        const landed = body.select !== false && deps.prepared?.threads.land(existing.threadId) ? store.switchTask(bot.id, existing.threadId) : null;
+        return json(res, 200, { ...(existing.replacementApplied && isDeepStrictEqual(existing.replacementApplied, body.replacementModelSelection) ? { replacementApplied: true as const } : {}), bot: publicBot(landed ?? bot), task: wireTask(existing, bot.modelSelection) } satisfies TaskResponse);
+      }
+      let cwd: string | undefined;
+      if (body.cwd !== undefined) {
+        const checked = validateBotCwd(body.cwd);
+        if (!checked.ok) return json(res, 400, { error: checked.error });
+        if (!checked.cwd) return json(res, 400, { error: "Choose an existing working folder, or omit cwd to use the bot's default" });
+        cwd = checked.cwd;
+      }
       if (body.projectId !== undefined && (typeof body.projectId !== "string" || !store.project(bot.id, body.projectId))) {
         return json(res, 400, { error: "projectId must belong to this bot" });
       }
-      const start = deps.newThreadStart(bot), startsOn = start.modelSelection && checkedModelSelection(start.modelSelection).ok ? start.modelSelection : undefined;
-      const level = startsOn && start.approvalMode === "ask" ? "ask" : body.approvalMode;
+      const start = deps.newThreadStart(bot);
+      const checked = replacement ? undefined
+        : refusesFallback ? validateStart(start.modelSelection)
+        : start.modelSelection && checkedModelSelection(start.modelSelection);
+      if (refusesFallback && checked && !checked.ok) return json(res, checked.status, refusalBody(checked));
+      const startsOn = replacement ?? (start.modelSelection && checked?.ok ? checked.selection : undefined);
+      const level = replacement || (startsOn && start.approvalMode === "ask") ? "ask" : body.approvalMode;
       // Who opened it decides who may answer its cards on a shared workspace, and on a team who sees it at all.
       const task = store.createTask(bot.id, typeof body.title === "string" ? body.title : undefined, body.select !== false, body.projectId, undefined, level, startsOn, cwd,
-        auth.kind === "session" ? (created) => threadStarters.set(created.threadId, actorKey(auth)) : undefined);
+        (created) => { if (body.prepare === true) deps.prepared?.threads.add(bot.id, created.threadId); if (auth.kind === "session") threadStarters.set(created.threadId, actorKey(auth)); }, key, Boolean(replacement));
       if (!task) return json(res, 500, { error: "couldn't create that task" });
+      if (body.quiet === true) store.patchTask(bot.id, task.threadId, { quiet: true });
       madeThread(bot.id, task.threadId);
-      return json(res, 201, { bot: publicBot(store.bot(bot.id)!), task: wireTask(task, store.bot(bot.id)!.modelSelection) } satisfies TaskResponse);
+      if (body.prepare === true) return json(res, 201, { prepared: task.threadId });
+      if (body.quiet !== true) deps.greetMaker?.(auth, bot.id, task.threadId);
+      return json(res, 201, { ...(replacement ? { replacementApplied: true as const } : {}), bot: publicBot(store.bot(bot.id)!), task: wireTask(task, store.bot(bot.id)!.modelSelection) } satisfies TaskResponse);
     }
     m = path.match(/^\/api\/bots\/([\w-]+)\/tasks\/delete$/);
     if (m && method === "POST") {
@@ -377,7 +466,7 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
       }
       if (body.pinnedMessageId !== undefined) {
         if (body.pinnedMessageId === null || body.pinnedMessageId === "") patch.pinnedMessageId = undefined;
-        else if (typeof body.pinnedMessageId === "string" && store.messagesFor(current.threadId).some((message) => message.id === body.pinnedMessageId)) patch.pinnedMessageId = body.pinnedMessageId;
+        else if (typeof body.pinnedMessageId === "string" && readMessage(current.threadId, body.pinnedMessageId) !== null) patch.pinnedMessageId = body.pinnedMessageId;
         else return json(res, 400, { error: "pinnedMessageId must belong to this thread" });
       }
       if (body.modelSelection !== undefined) {
@@ -413,10 +502,14 @@ export function createTaskRoutes(deps: TaskRouteDeps): RouteHandler & { deleteTa
         }, patch.modelSelection, body.updateBotDefault === true, body.resetApprovalToAsk === true, body.requireAvailableModel === true);
         if (!checked.ok) return json(res, checked.status, refusalBody(checked));
       }
+      const markRead = patch.archivedAt !== undefined && store.taskByThread(m[1], m[2])?.archivedAt === undefined
+        ? deps.prepareArchiveRead?.(auth, m[2]) : undefined;
+      if (markRead) patch.archiveReadId = markRead.archiveReadId;
       const task = patch.modelSelection
         ? store.switchTaskModel(m[1], m[2], patch.modelSelection, body.updateBotDefault === true, body.resetApprovalToAsk === true,
           { ...patch, ...hostedModels?.resetTask(current.modelSelection, patch.modelSelection) }, ownsBotModel)!
         : store.patchTask(m[1], m[2], patch)!;
+      if (task) markRead?.();
       if (patch.modelSelection) deps.modelSwitched?.(m[1], m[2], current.modelSelection, patch.modelSelection, body.updateBotDefault === true);
       return json(res, 200, { task: wireTask(task, store.bot(m[1])!.modelSelection), bot: publicBot(store.bot(m[1])!) } satisfies TaskResponse);
     }

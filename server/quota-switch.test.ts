@@ -2,6 +2,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { quotaResend } from "./host/quota-switch.ts";
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection, ProviderAdapter, ProviderSnapshot } from "./contracts.ts";
 import { createCoordinator, type Coordinator, type HostTurnResult } from "./coordinator.ts";
@@ -129,8 +130,8 @@ describe("quota switch", () => {
   beforeEach(() => {
     store = new Store(defaultSelection);
     bot = store.patchBot(store.createBot().id, { name: "Wren", modelSelection: defaultSelection() })!;
-    engines = [engine("claude", "claudeAgent", "Claude"), engine("codex", "codex", "Codex"), engine("cursor", "cursorAgent", "Cursor")];
-    resend = vi.fn<QuotaSwitchDeps["resend"]>(async () => undefined);
+    engines = [engine("claude", "claudeAgent", "Claude"), engine("codex", "codex", "Codex"), engine("kimi", "kimiAgent", "Kimi")];
+    resend = vi.fn<QuotaSwitchDeps["resend"]>(async () => ({ dispatched: Promise.resolve(true) }));
     gate = vi.fn<QuotaSwitchDeps["gate"]>((_thread, selection) => switchRefusal ? { ok: false, error: switchRefusal } : { ok: true, selection });
     switchRefusal = undefined;
     enabled = true;
@@ -180,11 +181,11 @@ describe("quota switch", () => {
     let backups: ModelSelection[];
     let passed: SkippedBackup[];
     let flags: { limit?: "engine" | "model" | "credits"; limitResetsAt?: number } | undefined;
-    const CODEX = { instanceId: "codex", model: "codex-default" }, CURSOR = { instanceId: "cursor", model: "cursor-default" };
+    const CODEX = { instanceId: "codex", model: "codex-default" }, KIMI = { instanceId: "kimi", model: "kimi-default" };
     beforeEach(() => {
       told = [];
       moves = [];
-      backups = [CODEX, CURSOR];
+      backups = [CODEX, KIMI];
       passed = [];
       flags = undefined;
       deps.turnStops = { failureCause: () => cause, read: () => (flags ? { flags } : undefined) };
@@ -202,10 +203,31 @@ describe("quota switch", () => {
       return ranOut(turn, why);
     };
 
+    it("keeps the reset warning when the backup accepts the message but fails during dispatch", async () => {
+      resend.mockImplementationOnce(quotaResend(async ({ threadId, onDispatch }) => {
+        queueMicrotask(() => onDispatch!(false));
+        return { threadId };
+      }));
+      expect(await limited({ messageId: said("please continue") })).toBeNull();
+      expect(resend).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts a queued backup without waiting for a provider to start", async () => {
+      resend.mockImplementationOnce(quotaResend(async ({ threadId }) => ({ threadId, queued: true })));
+      const messageId = said("please continue");
+      expect(await limited({ messageId })).toMatchObject({ id: messageId });
+    });
+
+    it("does not report a continuation when resending on the backup fails", async () => {
+      resend.mockRejectedValueOnce(new Error("busy"));
+      expect(await limited({ messageId: said("please continue") })).toBeNull();
+      expect(resend).toHaveBeenCalledTimes(1);
+    });
+
     it("moves the request to the first AI that can take it, sends the same message again there, offers no card and says so once", async () => {
       const quoted = store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "It will rain on Friday." }).id;
       const messageId = said("how's the weather", { dataContext: { cardId: "sales" }, replyToId: quoted });
-      expect(await limited({ messageId })).toBeNull();
+      expect(await limited({ messageId })).toMatchObject({ id: messageId });
 
       expect(cards()).toHaveLength(0);
       expect(gate.mock.calls[0]![1]).toEqual(CODEX);
@@ -233,7 +255,7 @@ describe("quota switch", () => {
       expect(gate, "nothing is tried while the conversation still works").not.toHaveBeenCalled();
       store.setTaskActivity(bot.id, bot.threadId, "idle");
       settle();
-      expect(await failing).toBeNull();
+      expect(await failing).not.toBeNull();
       expect(thread().modelSelection).toEqual(CODEX);
       expect(resend).toHaveBeenCalledTimes(1);
       expect(passed).toEqual([]);
@@ -267,10 +289,10 @@ describe("quota switch", () => {
         await new Promise((resolve) => setImmediate(resolve));
         if (change === "stopped") requests.get(bot.threadId)!.stopped = true;
         else if (change === "unlisted") backups = [];
-        else store.switchTaskModel(bot.id, bot.threadId, change === "switched" ? CURSOR : { ...defaultSelection(), variant: "high" }, false, false);
+        else store.switchTaskModel(bot.id, bot.threadId, change === "switched" ? KIMI : { ...defaultSelection(), variant: "high" }, false, false);
         answer();
         expect(await failing).toBeNull();
-        expect(thread().modelSelection, change).toEqual(change === "switched" ? CURSOR : change === "variant" ? { ...defaultSelection(), variant: "high" } : defaultSelection());
+        expect(thread().modelSelection, change).toEqual(change === "switched" ? KIMI : change === "variant" ? { ...defaultSelection(), variant: "high" } : defaultSelection());
         expect(resend, change).not.toHaveBeenCalled();
         expect(passed, change).toEqual([{ selection: CODEX, why: change === "unlisted" ? "not-configured" : "conversation-changed" }]);
         if (change === "switched" || change === "variant") store.switchTaskModel(bot.id, bot.threadId, defaultSelection(), false, false);
@@ -282,7 +304,7 @@ describe("quota switch", () => {
       backups = [backupWithEffort];
       const turn = begin(bot.threadId, { messageId: said("use backup reasoning") });
       coordinator.endTurn(turn.id, { ok: false, text: QUOTA });
-      expect(await ranOut(turn)).toBeNull();
+      expect(await ranOut(turn)).not.toBeNull();
       expect(thread().modelSelection).toEqual(backupWithEffort);
       expect(resend).toHaveBeenCalledTimes(1);
     });
@@ -306,7 +328,7 @@ describe("quota switch", () => {
       const turn = begin(bot.threadId, { messageId });
       store.appendMessage(bot.threadId, { role: "bot", kind: "compaction", compaction: { summary: "Earlier: the launch is on Friday.", firstKeptId: messageId, foldedThroughId: messageId, tokensBefore: 90_000, by: "harness" } });
       coordinator.endTurn(turn.id, { ok: false, text: QUOTA });
-      expect(await ranOut(turn)).toBeNull();
+      expect(await ranOut(turn)).not.toBeNull();
       expect(thread().modelSelection).toEqual(CODEX);
       expect(resend).toHaveBeenCalledTimes(1);
     });
@@ -318,7 +340,7 @@ describe("quota switch", () => {
       const failing = ranOut(turn, QUOTA, false, thread(), new Promise<void>((resolve) => { settle = resolve; }));
       store.appendMessage(bot.threadId, { role: "bot", kind: "screen", png: "iVBORw0KGgo=", mime: "image/png" });
       settle();
-      expect(await failing).toBeNull();
+      expect(await failing).not.toBeNull();
       expect(thread().modelSelection).toEqual(CODEX);
       expect(resend).toHaveBeenCalledTimes(1);
     });
@@ -331,7 +353,7 @@ describe("quota switch", () => {
       store.appendMessage(bot.threadId, { role: "bot", kind: "text", text: "Your morning digest is ready.",
         automation: { routineId: "r1", runId: "run-1", name: "Morning digest", trigger: "schedule", executionThreadId: "routine-thread", scheduledFor: 1_800_000_000_000 } });
       settle();
-      expect(await failing).toBeNull();
+      expect(await failing).not.toBeNull();
       expect(thread().modelSelection).toEqual(CODEX);
       expect(resend).toHaveBeenCalledTimes(1);
     });
@@ -348,7 +370,7 @@ describe("quota switch", () => {
 
     it("goes by the engine's own limit flag and its reset when it gives them", async () => {
       flags = { limit: "engine", limitResetsAt: 1_900_000_000_000 };
-      await limited({ messageId: said("hi") }, "This Claude account has reached its 5-hour limit, which resets Oct 28 at 2:00 PM.");
+      await limited({ messageId: said("hi") }, "Your Claude 5-hour limit is used up. It resets Oct 28 at 2:00 PM.");
       expect(thread().modelSelection).toEqual(CODEX);
       expect(told[0]!.facts).toEqual({ resetsAt: 1_900_000_000_000, scope: "engine", backup: CODEX });
       expect(moves).toEqual([{ threadId: bot.threadId, from: defaultSelection(), to: CODEX, resetsAt: 1_900_000_000_000 }]);
@@ -368,13 +390,13 @@ describe("quota switch", () => {
     it.each<[string, () => void, Omit<SkippedBackup, "selection">]>([
       ["one that cannot run a turn now", () => { engines[1] = engine("codex", "codex", "Codex", { snapshot: async () => ({ state: "unavailable", reason: "signed out" }) }); }, { why: "not-ready" }],
       ["one the model-switch gate refuses", () => { gate.mockImplementationOnce(() => ({ ok: false, error: "the bot is working" })); }, { why: "switch-refused", detail: "the bot is working" }],
-      ["one that does not support this AI's tools", () => { engines[0] = engine("claude", "claudeAgent", "Claude", { adapter: { capabilities: caps({ agentsMcp: true }) } }); engines[2] = engine("cursor", "cursorAgent", "Cursor", { adapter: { capabilities: caps({ agentsMcp: true }) } }); }, { why: "missing-capability" }],
+      ["one that does not support this AI's tools", () => { engines[0] = engine("claude", "claudeAgent", "Claude", { adapter: { capabilities: caps({ agentsMcp: true }) } }); engines[2] = engine("kimi", "kimiAgent", "Kimi", { adapter: { capabilities: caps({ agentsMcp: true }) } }); }, { why: "missing-capability" }],
     ])("skips %s, says why, and carries on with the next", async (_name, arrange, why) => {
       arrange();
       await limited({ messageId: said("hi") });
-      expect(thread().modelSelection).toEqual(CURSOR);
+      expect(thread().modelSelection).toEqual(KIMI);
       expect(resend).toHaveBeenCalledTimes(1);
-      expect(told[0]!.facts).toMatchObject({ backup: CURSOR });
+      expect(told[0]!.facts).toMatchObject({ backup: KIMI });
       expect(passed).toEqual([{ selection: CODEX, ...why }]);
     });
 
@@ -384,18 +406,18 @@ describe("quota switch", () => {
       await vi.waitFor(() => expect(timers.filter((timer) => !timer.cancelled).map((timer) => timer.ms)).toEqual([PROBE_TIMEOUT_MS]));
       timers.find((timer) => !timer.cancelled)!.fire();
       await going;
-      expect(thread().modelSelection).toEqual(CURSOR);
+      expect(thread().modelSelection).toEqual(KIMI);
       expect(passed).toEqual([{ selection: CODEX, why: "probe-timed-out" }]);
     });
 
     it("says why a backup was left out even when nothing is sent again", async () => {
       const left: SkippedBackup = { selection: CODEX, why: "same-plan" };
-      deps.takeover = { ...deps.takeover!, weighBackups: () => ({ backups: [CURSOR], skipped: [left] }) };
+      deps.takeover = { ...deps.takeover!, weighBackups: () => ({ backups: [KIMI], skipped: [left] }) };
       quota = createQuotaSwitch(deps);
       await ranOut(begin(bot.threadId, { messageId: said("hi") }), QUOTA, true);
       expect(resend).not.toHaveBeenCalled();
       expect(passed).toEqual([left]);
-      expect(told[0]!.facts).toMatchObject({ backup: CURSOR });
+      expect(told[0]!.facts).toMatchObject({ backup: KIMI });
     });
 
     it("never moves to an AI known to be at its own limit, until a turn on it works again", async () => {
@@ -404,7 +426,7 @@ describe("quota switch", () => {
       const onCodex = store.projectBotForTask(bot.id, codexThread)!;
       await ranOut(begin(codexThread), "usage limit reached", true, onCodex);
       await limited({ messageId: said("hi") });
-      expect(thread().modelSelection).toEqual(CURSOR);
+      expect(thread().modelSelection).toEqual(KIMI);
       quota.turnSucceeded(onCodex, codexThread);
       store.switchTaskModel(bot.id, bot.threadId, defaultSelection(), false, false);
       await limited({ messageId: said("hi again") });
@@ -665,8 +687,8 @@ describe("quota switch", () => {
       expect(resend).not.toHaveBeenCalled();
       expect(notices()).toContainEqual({ name: "notice: Codex is no longer available — nothing switched.", ok: false });
       // the other engine on the card can still be chosen
-      await answer(card, "Cursor");
-      expect(thread().modelSelection.instanceId).toBe("cursor");
+      await answer(card, "Kimi");
+      expect(thread().modelSelection.instanceId).toBe("kimi");
       expect(resend).toHaveBeenCalledTimes(1);
     });
 
@@ -699,9 +721,9 @@ describe("quota switch", () => {
       expect(notices()).toEqual([{ name: "notice: Codex is no longer configured — nothing switched.", ok: false }]);
       // Gone for good, so it leaves the card; what is left can still be chosen.
       expect(pending()?.id).toBe(card.id);
-      expect(cardNow(card)).toMatchObject({ options: ["Cursor", NOT_NOW], quotaSwitch: { engines: [{ instanceId: "cursor", name: "Cursor" }] } });
-      expect(await answer(card, "Cursor")).toBe("answered");
-      expect(thread().modelSelection.instanceId).toBe("cursor");
+      expect(cardNow(card)).toMatchObject({ options: ["Kimi", NOT_NOW], quotaSwitch: { engines: [{ instanceId: "kimi", name: "Kimi" }] } });
+      expect(await answer(card, "Kimi")).toBe("answered");
+      expect(thread().modelSelection.instanceId).toBe("kimi");
       expect(resend).toHaveBeenCalledTimes(1);
     });
 
@@ -735,8 +757,8 @@ describe("quota switch", () => {
       expect(notices()).toEqual([{ name: "notice: Codex did not answer in time — nothing switched. Try again in a moment.", ok: false }]);
       // the card is free again: another engine on it can be chosen
       expect(pending()?.id).toBe(card.id);
-      expect(await answer(card, "Cursor")).toBe("answered");
-      expect(thread().modelSelection.instanceId).toBe("cursor");
+      expect(await answer(card, "Kimi")).toBe("answered");
+      expect(thread().modelSelection.instanceId).toBe("kimi");
     });
 
     it("sends nothing again into a thread that is already working on the chosen engine", async () => {

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { MemoryModelRun, MemoryModelStatus } from "../shared/memory-model.ts";
 import { writeFileAtomic } from "./atomic.ts";
 import { DATA_DIR } from "./config.ts";
-import { CaptureBuffer, captureItemLimit, capturePrompt, captureSize, newCandidates, parseCandidates, statedInConversation, worthCapturing, type Candidate, type CaptureBatch, type CaptureTurn } from "./memory-capture.ts";
+import { CaptureBuffer, captureItemLimit, capturePrompt, captureSize, heldBySkill, newCandidates, parseCandidates, statedInConversation, worthCapturing, type Candidate, type CaptureBatch, type CaptureTurn } from "./memory-capture.ts";
 import { DREAM_FIRST_LOOKBACK_MS, DREAM_MIN_CONVERSATIONS, dreamPrompt, parseDream, type DreamConversation } from "./memory-dream.ts";
 import { checkDreamFacts } from "./memory-fact-checks.ts";
 import { factIdentity, isExpired, lineFactIdentity, notebookIdentities, parseMemoryEntries } from "./memory-entries.ts";
@@ -59,7 +59,8 @@ export function upkeepEnabled(bot: Pick<UpkeepBot, "memoryUpkeep" | "memoryEnabl
 export interface UpkeepDeps {
   bots: () => readonly UpkeepBot[];
   bot: (id: string) => UpkeepBot | undefined;
-  engine: (botId: string) => UpkeepEngine | null;
+  /** `asker`: the one person whose words this call reads. */
+  engine: (botId: string, asker?: string) => UpkeepEngine | null;
   busy: (botId: string) => boolean;
   addToAboutMe: (from: { botId: string; botName: string }, texts: readonly string[]) => number;
   sourceLabel: (botId: string, threadId: string) => string;
@@ -72,7 +73,10 @@ export interface UpkeepDeps {
   dreamer?: () => string | undefined;
   quietMs: () => number;
   tidyHour: () => number;
-  writing?: <T>(botId: string, write: () => T) => T;
+  writing?: <T>(botId: string, write: () => T) => T | Promise<T>;
+  /** The bot's learned skills that hold the person's own rules, whole: a preference one of them already holds is a task
+   * rule, not a memory. */
+  skillTexts?: (botId: string) => readonly string[];
   now?: () => Date;
   log?: (line: string) => void;
 }
@@ -360,7 +364,7 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     return promise;
   };
 
-  const writing = deps.writing ?? (<T>(_botId: string, write: () => T): T => write());
+  const writing = deps.writing ?? (<T>(_botId: string, write: () => T): T | Promise<T> => write());
 
   /** Files items under one source label, with the step and thread (when there is one) on every journal row. */
   function fileCandidates(botId: string, candidates: readonly Candidate[], filed: { source: string; via: string; threadId?: string }): { added: number; topics: number; kept: { text: string; where: string }[] } {
@@ -395,10 +399,11 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
       const unseen = group.filter((candidate) => !seen.has(factIdentity(candidate.text)));
       const lines = unseen.map((candidate) => memoryEntry(candidate.text, { source, now: now(), ...(candidate.until ? { until: candidate.until } : {}) }));
       if (!lines.length) continue;
-      const title = name.replace(/\.md$/, "").replace(/-/g, " ");
+      const title = group.find((candidate) => candidate.topicTitle)?.topicTitle || name.replace(/\.md$/, "").replace(/-/g, " ");
+      const description = group.find((candidate) => candidate.topicDescription)?.topicDescription;
       const aliases = [...new Set(group.flatMap((candidate) => candidate.topicAliases ?? []))];
       try {
-        writeMemoryTopic(botId, name, mergeTopicText(current, { title, aliases, lines }));
+        writeMemoryTopic(botId, name, mergeTopicText(current, { title, ...(description ? { description } : {}), aliases, lines }));
       } catch {
         continue;
       }
@@ -448,7 +453,8 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     const refused: CaptureReport = { at, added: 0, topics: 0, aboutMe: 0, note: "this conversation no longer feeds the bot's memory" };
     const conversations = [...byThread.values()].filter((conversation) => allowed(conversation.threadId));
     if (!conversations.length) return refused;
-    const engine = deps.engine(id);
+    const askers = new Set(conversations.flatMap(({ turns }) => turns.map((turn) => turn.asker))), asker = askers.size === 1 ? [...askers][0] : undefined;
+    const engine = deps.engine(id, asker);
     if (!engine?.generateText) {
       const report = { at, added: 0, topics: 0, aboutMe: 0, note: NO_TEXT_ENGINE };
       record(id, { lastCapture: report });
@@ -477,12 +483,14 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     if (!upkeepEnabled(deps.bot(id))) return off;
     const still = conversations.map((conversation) => allowed(conversation.threadId));
     if (!still.some(Boolean)) return refused;
+    const skillTexts = deps.skillTexts?.(id) ?? [];
     const filed = attribute(parseCandidates(answer, today, captureItemLimit(conversations.length)), conversations, still).flatMap((item) => {
       const turns = conversations[item.at]!.turns;
       if (isForgotten(item.candidate.text) || !statedInConversation(item.candidate, turns, false)) return [];
+      if (item.candidate.kind === "preference" && heldBySkill([item.candidate.evidence ?? "", item.candidate.text], skillTexts)) return [];
       return [{ ...item, aboutMe: item.aboutMe && statedInConversation(item.candidate, turns, true) }];
     });
-    const { added, topics } = writing(id, () => {
+    const { added, topics } = await writing(id, () => {
       let added = 0;
       let topics = 0;
       conversations.forEach((conversation, i) => {
@@ -496,7 +504,7 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     });
     const learned = filed.filter((item) => item.aboutMe).map((item) => item.candidate.text);
     const aboutMe = learned.length && learnsAboutMe(bot) ? deps.addToAboutMe({ botId: id, botName: bot.name }, learned) : 0;
-    const organized = await organize(id);
+    const organized = await organize(id, asker);
     const report: CaptureReport = { at, added, topics, aboutMe, organized };
     if (cancelled(started)) return report;
     record(id, { lastCapture: report });
@@ -570,9 +578,9 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     },
   });
 
-  async function organize(botId: string): Promise<number> {
+  async function organize(botId: string, asker?: string): Promise<number> {
     const started = generation;
-    const engine = deps.engine(botId);
+    const engine = deps.engine(botId, asker);
     if (!engine?.generateText) return 0;
     const today = memoryDate(now());
     const core = new Set(loaded().bots[botId]?.core ?? []);
@@ -590,7 +598,7 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     const judgedCore = candidates.filter((entry) => !moved.has(entry.line)).map((entry) => factIdentity(entry.body));
     record(botId, { core: [...new Set([...(loaded().bots[botId]?.core ?? []), ...judgedCore])].slice(-MAX_CORE) });
     if (!moves.length) return 0;
-    return writing(botId, () => {
+    return await writing(botId, () => {
       const { byTopic } = applyMoves(before, moves);
       const sourceLines = before.split("\n");
       const written = new Set<number>();
@@ -685,7 +693,7 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
     if (planChanges(plan)) {
       const { text, archived } = applyTidy(before, plan, today);
       // The archive is written first: a line is never out of MEMORY.md before it is in the archive.
-      writing(botId, () => {
+      await writing(botId, () => {
         if (archived.length) appendArchive(botId, archived);
         writeMemoryFile(botId, text);
       });
@@ -731,7 +739,7 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
       topicDeferred += topicPlan.deferred;
       if (!planChanges(topicPlan)) continue;
       const tidied = applyTidy(topicBefore, topicPlan, today);
-      writing(botId, () => {
+      await writing(botId, () => {
         if (tidied.archived.length) appendArchive(botId, tidied.archived);
         writeMemoryTopic(botId, topic.name, tidied.text);
       });
@@ -801,11 +809,12 @@ export function createMemoryUpkeep(deps: UpkeepDeps): MemoryUpkeep {
       return late;
     }
     const dreamt = parseDream(answer, conversations.length, notebook.length);
-    dreamt.learned = dreamt.learned.filter((item) => checkDreamFacts(item.text, item.from, item.evidence, conversations) && !isForgotten(item.text));
+    const skillTexts = deps.skillTexts?.(botId) ?? [];
+    dreamt.learned = dreamt.learned.filter((item) => checkDreamFacts(item.text, item.from, item.evidence, conversations) && !isForgotten(item.text) && !heldBySkill([...item.evidence ?? [], item.text], skillTexts));
     dreamt.outdated = dreamt.outdated.filter((item) => checkDreamFacts(item.now, item.from, item.evidence, conversations) && !isForgotten(item.now));
     const source = `dream across ${conversations.length} chats`;
     // Re-read inside the write: if the notes changed after the prompt, its line numbers are stale.
-    const written = writing(botId, () => {
+    const written = await writing(botId, () => {
       const before = readRaw(botId, "MEMORY.md") ?? "";
       const outdated: DreamReport["outdated"] = [];
       const stale = dreamt.outdated.length > 0 && before !== first;

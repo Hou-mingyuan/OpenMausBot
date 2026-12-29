@@ -6,9 +6,10 @@ import type { SendTurnInput } from "./contracts.ts";
 import { unbridgedServer } from "./drivers/agents-bridge.ts";
 import { GATE_APPS_ENV, REMOTE_MCP_APPS_ENV, type AppMount } from "./mcp-app-observer.ts";
 import { DEFAULT_RESULT_BUDGET, QUERY_TOOL_NAME } from "./mcp-trim.ts";
-import { REMOTE_MCP_CONFIG_ENV, remoteMcpSpec } from "./mcp-http.ts";
+import { REMOTE_MCP_CONFIG_ENV, bypassesProxy, remoteMcpSpec } from "./mcp-http.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
 import { TOOL_SCHEMA_PROFILE_ENV, type ToolSchemaProfileId } from "./tool-schema-profile.ts";
+import { splitPrivateValue } from "./mcp-private-config.ts";
 
 export type { AppMount } from "./mcp-app-observer.ts";
 
@@ -123,11 +124,22 @@ function networkEnv(source: NodeJS.ProcessEnv | Record<string, string | undefine
   return env;
 }
 
+/** Whether a mount of `url` connects to it itself. False through an HTTP proxy, where only the proxy knows if it answers. */
+export function connectsItself(url: string, source: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): boolean {
+  const target = new URL(url);
+  if (target.protocol === "https:") return LOOPBACK.includes(target.hostname) || !PROXY_ENV.some((name) => source[name]);
+  return !(source.http_proxy || source.HTTP_PROXY) || bypassesProxy(target, [source.no_proxy, source.NO_PROXY].filter(Boolean).join(","));
+}
+
+/** How a mount serves its tools through a search: `always` when the turn's tool menu left the server out, else only once
+ * they are too many to list; `record` is where its whole list is kept for the next turn's menu. */
+export interface ToolSearchMount { always?: boolean; record?: string }
+
 export interface StdioServerOptions {
   nodeEnv?: Record<string, string>;
   execPath?: string;
   sourceEnv?: NodeJS.ProcessEnv | Record<string, string | undefined>;
-  directory?: { name: string; toolScope?: ToolScope };
+  directory?: { name: string; toolScope?: ToolScope } & ToolSearchMount;
   configEnvName?: string;
   apps?: AppMount;
 }
@@ -145,7 +157,8 @@ export function mcpStdioServer(server: unknown, options: StdioServerOptions = {}
   if (options.directory) {
     const scope = parseToolScope(options.directory.toolScope);
     if (!/^[a-z][a-z0-9_-]{0,31}$/.test(options.directory.name) || !scope.ok) throw new Error("Invalid MCP tool search configuration.");
-    directory = JSON.stringify({ name: options.directory.name, ...(scope.scope ? { toolScope: scope.scope } : {}) });
+    const { always, record } = options.directory;
+    directory = JSON.stringify({ name: options.directory.name, ...(scope.scope ? { toolScope: scope.scope } : {}), ...(always ? { always: true } : {}), ...(record ? { record } : {}) });
   }
   const settings = {
     OMB_REMOTE_MCP_SERVER: JSON.stringify(remote),
@@ -173,7 +186,8 @@ export function gateServer(input: {
   nodeEnv?: Record<string, string>;
   execPath?: string;
   configEnvName?: string;
-  directory?: boolean;
+  /** A search over the server's tools: a URL server's proxy serves it, and for a command server the gate does. */
+  directory?: boolean | ToolSearchMount;
   sourceEnv?: NodeJS.ProcessEnv | Record<string, string | undefined>;
   gateRemote?: boolean;
   apps?: AppMount;
@@ -187,13 +201,15 @@ export function gateServer(input: {
   if (!parsed.ok) throw new Error(parsed.error);
   const scoped = parsed.scope !== undefined;
   const remote = remoteMcpSpec(server) !== undefined;
-  if (budget <= 0 && !scoped && !apps && !schemaProfile && !limitsTools) return null;
-  const directory = input.directory === true && remote;
+  const search = input.directory === true ? {} : input.directory || undefined;
+  const directory = search !== undefined && remote;
+  const ownSearch = search !== undefined && !remote;
+  if (budget <= 0 && !scoped && !apps && !schemaProfile && !limitsTools && !ownSearch) return null;
   const proxyOptions = {
     nodeEnv: input.nodeEnv,
     execPath: input.execPath,
     sourceEnv: input.sourceEnv,
-    ...(directory ? { directory: { name, ...(scoped ? { toolScope: parsed.scope } : {}) } } : {}),
+    ...(directory ? { directory: { name, ...(scoped ? { toolScope: parsed.scope } : {}), ...search } } : {}),
     ...(apps && remote ? { apps } : {}),
   };
   if (!scoped && remote && !(input.gateRemote === true && budget > 0)) {
@@ -216,9 +232,10 @@ export function gateServer(input: {
     OMB_GATE_BUDGET: String(budget),
     ...(scoped ? { OMB_GATE_TOOL_SCOPE: JSON.stringify(parsed.scope) } : {}),
     ...(directory ? { OMB_GATE_DIRECTORY: "1" } : {}),
+    ...(ownSearch ? { OMB_GATE_SEARCH: search.always ? "always" : "auto", ...(search.record ? { OMB_GATE_RECORD: search.record } : {}) } : {}),
     ...(apps && !remote ? { [GATE_APPS_ENV]: JSON.stringify(apps) } : {}),
   };
-  if (input.configEnvName && ((!scoped && !(apps && !remote)) || !/^OMB_GATE_CONFIG_[a-f0-9]{64}$/.test(input.configEnvName))) {
+  if (input.configEnvName && ((!scoped && !(apps && !remote) && !ownSearch) || !/^OMB_GATE_CONFIG_[a-f0-9]{64}$/.test(input.configEnvName))) {
     throw new Error("Invalid private MCP gate configuration.");
   }
   return {
@@ -227,7 +244,7 @@ export function gateServer(input: {
     env: {
       ...input.nodeEnv,
       ...(schemaProfile ? { [TOOL_SCHEMA_PROFILE_ENV]: schemaProfile } : {}),
-      ...(input.configEnvName ? { [input.configEnvName]: JSON.stringify(env) } : env),
+      ...(input.configEnvName ? { [input.configEnvName]: JSON.stringify(env) } : { ...env, ...splitPrivateValue("OMB_GATE_UPSTREAM", env.OMB_GATE_UPSTREAM) }),
     },
   };
 }

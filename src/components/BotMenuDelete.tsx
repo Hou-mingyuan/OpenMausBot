@@ -1,9 +1,12 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Loader2, Trash2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { isTickable } from "@/lib/bulk-select";
-import { currentTaskBot, useStore, type Action, type Bot } from "@/state/store";
+import { currentTaskBot, type Action, type Bot } from "@/state/store";
+import { leavesRunsOut } from "@/state/held-runs"; import { loadEveryThread } from "@/state/left-out-runs";
+import { useStoreRef } from "@/state/store-ref";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { bulkDeleteBody, bulkDeleteOutcome, deleteThreadsInBulk } from "./BulkSelectBar";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -22,13 +25,13 @@ export function BotDeleteMenuItem({ deleting, onClick, className = "flex w-full 
       )}
     >
       {deleting ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={16} />}
-      {deleting ? t("sidebar.bot.deleteChecking") : t("common.delete")}
+      {deleting ? t("sidebar.bot.deleteChecking") : t("sidebar.bot.delete")}
     </button>
   );
 }
 
 export function allThreadRows(bot: Bot) {
-  return (bot.tasks ?? []).filter((task) => !task.routineRunId).map((task) => {
+  return (bot.tasks ?? []).map((task) => {
     // A closed thread keeps its own state: the bot working in another thread must not make it look running.
     if (task.closedBy) return { ...task, busy: task.busy ?? (task.activity === "working" || task.activity === "waiting-on-you"), activity: task.activity };
     const thread = currentTaskBot(bot, task.threadId);
@@ -67,17 +70,31 @@ export function deleteAllThreadsCopy(rows: ThreadRows, simple = false, scope: De
 }
 
 export function useDeleteAllThreads(simple = false) {
-  const { state, dispatch } = useStore();
+  const dispatch = useStoreDispatch(), store = useStoreRef();
   const [asked, setAsked] = useState<{ botId: string; scope: DeleteScope } | null>(null);
   const [pending, setPending] = useState(false);
-  const bot = asked === null ? undefined : state.bots.find((candidate) => candidate.id === asked.botId);
+  const bot = useStoreSelector((state) => (asked === null ? undefined : state.bots.find((candidate) => candidate.id === asked.botId)));
   const scope = asked?.scope ?? "all";
   const run = () => {
     if (!bot || pending) return;
     setPending(true);
     void deleteAllThreads(bot, dispatch, scope).finally(() => { setPending(false); setAsked(null); });
   };
-  const dialog = <ConfirmDialog open={bot !== undefined} {...deleteAllThreadsCopy(bot ? allThreadRows(bot) : [], simple, scope)} icon={<Trash2 size={18} />}
+  // Offered without knowing (the finished runs were not held), and once they are, none is closed: the outcome says so.
+  const none = bot !== undefined && scope === "closed" && !pending && closedThreadRows(allThreadRows(bot)).length === 0;
+  useEffect(() => {
+    if (!none) return;
+    setAsked(null);
+    dispatch({ type: "notice", notice: { kind: "note", botName: null, text: bulkDeleteOutcome({ responses: [] }) } });
+  }, [none, dispatch]);
+  const dialog = <ConfirmDialog open={bot !== undefined && !none} {...deleteAllThreadsCopy(bot ? allThreadRows(bot) : [], simple, scope)} icon={<Trash2 size={18} />}
     pending={pending} onCancel={() => { if (!pending) setAsked(null); }} onConfirm={run} />;
-  return { ask: (botId: string, askedScope: DeleteScope = "all") => setAsked({ botId, scope: askedScope }), dialog };
+  // The question counts what goes, and what goes is what is known here: finished automation runs the list left out first.
+  const ask = (botId: string, askedScope: DeleteScope = "all") => {
+    const show = () => setAsked({ botId, scope: askedScope });
+    const known = store.state().bots.find((candidate) => candidate.id === botId);
+    if (!leavesRunsOut(known)) return show();
+    void loadEveryThread(dispatch, known).then(show, (error: unknown) => dispatch({ type: "error", message: error instanceof Error ? error.message : String(error) }));
+  };
+  return { ask, dialog };
 }

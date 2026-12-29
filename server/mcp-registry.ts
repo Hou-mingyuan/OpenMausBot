@@ -1,6 +1,8 @@
 import { z } from "zod";
 
+import { isGoogleServiceName } from "../shared/google-mcp.ts";
 import { RESERVED_MCP_NAMES, slugMcpName } from "../shared/mcp-name.ts";
+import type { McpPickerServer, McpServerSelectionFacts } from "../shared/mcp-bot-access.ts";
 import type { McpServerSpec, RemoteMcpSpec, StdioMcpSpec } from "./contracts.ts";
 import { MCP_RESTART_ENV } from "./mcp-app-catalog.ts";
 import { trimmedHeaderValues, unsendableHeader } from "./bot-box/broker-headers.ts";
@@ -29,6 +31,12 @@ export interface StoredStdioMcpServer extends StdioMcpSpec {
   bot?: string;
   /** "Show its apps in chat": stored only as `false`; on by default. */
   apps?: false;
+  /** Selected-only: bots on "every server" use it only when picked for it (shared/mcp-bot-access.ts). Set from the
+   * server's Bots section, never by a bot; stored only as `true`. */
+  optIn?: true;
+  /** A selection of bots for this server was started and not finished: it stays off, and cannot be turned on, until the
+   * selection is saved again (server/host/mcp-bot-access-host.ts). Stored only as `true`. */
+  accessPending?: true;
 }
 /** An app pre-registered with the server's authorization server; its secret is a credential, never listed. Without a
  * client ID it holds only the scopes the sign-in asks for, and the app registers itself. */
@@ -41,7 +49,8 @@ export interface McpOAuthClientConfig {
   redirectUri?: string;
 }
 
-/** The return address a configured app may name: this server's https address, at the callback path. An empty value asks
+/** The return address a configured app may name: this server's https address at the callback path, or a fixed loopback
+ * port for a desktop app whose provider only takes `http://127.0.0.1:<port>/mcp-oauth/callback`. An empty value asks
  * for the default loopback address instead. */
 export function mcpConfiguredRedirectError(value: string): string | null {
   if (!value) return null;
@@ -49,10 +58,12 @@ export function mcpConfiguredRedirectError(value: string): string | null {
   try {
     url = new URL(value);
   } catch {
-    return "The redirect URI must be an https address ending in /mcp-oauth/callback.";
+    return "The redirect URI must be an https address ending in /mcp-oauth/callback, or http://127.0.0.1:<port>/mcp-oauth/callback.";
   }
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/mcp-oauth/callback") {
-    return "The redirect URI must be an https address ending in /mcp-oauth/callback.";
+  const loopback = url.protocol === "http:" && (url.hostname === "127.0.0.1" || url.hostname === "localhost")
+    && Number(url.port) >= 1024 && Number(url.port) <= 65_535;
+  if ((url.protocol !== "https:" && !loopback) || url.username || url.password || url.search || url.hash || url.pathname !== "/mcp-oauth/callback") {
+    return "The redirect URI must be an https address ending in /mcp-oauth/callback, or http://127.0.0.1:<port>/mcp-oauth/callback.";
   }
   return null;
 }
@@ -65,6 +76,11 @@ export interface StoredRemoteMcpServer extends RemoteMcpSpec {
   bot?: string;
   /** "Show its apps in chat": stored only as `false`; on by default. */
   apps?: false;
+  /** Selected-only: bots on "every server" use it only when picked for it (shared/mcp-bot-access.ts). Set from the
+   * server's Bots section, never by a bot; stored only as `true`. */
+  optIn?: true;
+  /** See `StoredStdioMcpServer.accessPending`. */
+  accessPending?: true;
 }
 export type StoredMcpServer = StoredStdioMcpServer | StoredRemoteMcpServer;
 
@@ -79,6 +95,8 @@ export interface StdioMcpServerListing {
   runsOn?: McpRunsOn;
   apps: boolean;
   bot?: string;
+  optIn?: true;
+  accessPending?: true;
 }
 export interface RemoteMcpServerListing {
   name: string;
@@ -91,6 +109,8 @@ export interface RemoteMcpServerListing {
   oauth?: { clientId?: string; scopes: string[]; clientSecretConfigured: boolean; redirectUri?: string; redirectUriDefault?: boolean };
   runsOn?: McpRunsOn;
   bot?: string;
+  optIn?: true;
+  accessPending?: true;
 }
 export type McpServerListing = StdioMcpServerListing | RemoteMcpServerListing;
 
@@ -110,37 +130,17 @@ export function mcpServerProblemFor(servers: Record<string, unknown> | undefined
   return mcpServerServes(server, botId) ? null : "that server belongs to another bot";
 }
 
-/** How many MCP servers one bot can use: the shared ones plus its own. */
-export const MAX_MCP_SERVERS = 20;
-/** How many the whole install can hold, shared and per-bot together. */
+/** How many MCP servers the whole install can hold, shared and per-bot together; a bot can use every one it may start. */
 export const MAX_MCP_SERVERS_TOTAL = 100;
 
-/** How many servers there are, how many every bot uses, and the most any one bot has of its own. */
-function countMcpServers(values: readonly unknown[]): { total: number; shared: number; mostOwn: number } {
-  const own = new Map<string, number>();
-  let shared = 0;
-  for (const value of values) {
-    const bot = value && typeof value === "object" ? (value as { bot?: unknown }).bot : undefined;
-    if (typeof bot === "string" && bot) own.set(bot, (own.get(bot) ?? 0) + 1);
-    else shared++;
-  }
-  return { total: values.length, shared, mostOwn: Math.max(0, ...own.values()) };
-}
-
-/** Why `adding` would not fit next to `current`: at most 100 servers in all, and no bot may use more than 20, the shared ones plus its own. */
+/** Why `adding` would not fit next to `current`. */
 export function mcpServerLimitError(current: Record<string, unknown>, adding: readonly unknown[]): string | null {
-  const { total, shared, mostOwn } = countMcpServers([...Object.values(current), ...adding]);
-  if (total > MAX_MCP_SERVERS_TOTAL) return `You can add at most ${MAX_MCP_SERVERS_TOTAL} MCP servers in all.`;
-  if (shared + mostOwn <= MAX_MCP_SERVERS) return null;
-  return mostOwn
-    ? `A bot can use at most ${MAX_MCP_SERVERS} MCP servers: the shared ones plus its own.`
-    : `You can add at most ${MAX_MCP_SERVERS} MCP servers.`;
+  return Object.keys(current).length + adding.length > MAX_MCP_SERVERS_TOTAL ? `You can add at most ${MAX_MCP_SERVERS_TOTAL} MCP servers in all.` : null;
 }
 
-/** How many more shared servers (ones every bot uses) fit next to `current`. */
-export function mcpSharedServerRoom(current: Record<string, unknown>): number {
-  const { total, shared, mostOwn } = countMcpServers(Object.values(current));
-  return Math.max(0, Math.min(MAX_MCP_SERVERS_TOTAL - total, MAX_MCP_SERVERS - shared - mostOwn));
+/** How many more servers fit next to `current`. */
+export function mcpServerRoom(current: Record<string, unknown>): number {
+  return Math.max(0, MAX_MCP_SERVERS_TOTAL - Object.keys(current).length);
 }
 
 const MAX_ARGS = 64;
@@ -239,6 +239,8 @@ const stdioEntrySchema = z.object({
   runsOn: runsOnSchema.optional(),
   apps: z.boolean().optional(),
   bot: z.string().regex(BOT_ID).optional(),
+  optIn: z.literal(true).optional(),
+  accessPending: z.literal(true).optional(),
 }).strict();
 
 /** `runsOn: null` says it runs here after all; left out, an edit keeps the computer it runs on and the bot it is for. */
@@ -271,6 +273,8 @@ const remoteEntrySchema = z.object({
   runsOn: runsOnSchema.optional(),
   apps: z.boolean().optional(),
   bot: z.string().regex(BOT_ID).optional(),
+  optIn: z.literal(true).optional(),
+  accessPending: z.literal(true).optional(),
 }).strict();
 
 const remoteMutationSchema = remoteEntrySchema.extend({
@@ -379,8 +383,19 @@ function parseStdio(raw: unknown, mutation: boolean, existing?: StoredMcpServer)
       ...runsOnFor(parsed.data.runsOn, mutation, existing),
       ...appsFor(parsed.data.apps, mutation, existing),
       ...botFor(parsed.data.bot, mutation, existing),
+      ...optInFor(parsed.data.optIn, mutation, existing),
+      ...pendingFor(parsed.data.accessPending, mutation, existing),
     },
   };
+}
+
+/** Kept on an edit, so changing a server's address or keys never reopens it to bots it was closed to. */
+function optInFor(value: true | undefined, mutation: boolean, existing?: StoredMcpServer): { optIn?: true } {
+  return value ?? (mutation ? existing?.optIn : undefined) ? { optIn: true } : {};
+}
+
+function pendingFor(value: true | undefined, mutation: boolean, existing?: StoredMcpServer): { accessPending?: true } {
+  return value ?? (mutation ? existing?.accessPending : undefined) ? { accessPending: true } : {};
 }
 
 function botFor(value: string | undefined, mutation: boolean, existing?: StoredMcpServer): { bot?: string } {
@@ -420,6 +435,8 @@ function parseRemote(raw: unknown, mutation: boolean, existing?: StoredMcpServer
       ...runsOnFor(parsed.data.runsOn, mutation, existing),
       ...appsFor(parsed.data.apps, mutation, existing),
       ...botFor(parsed.data.bot, mutation, existing),
+      ...optInFor(parsed.data.optIn, mutation, existing),
+      ...pendingFor(parsed.data.accessPending, mutation, existing),
     },
   };
 }
@@ -452,8 +469,13 @@ export function parseMcpServerMutation(
 ): Parsed {
   const nameError = mcpServerNameError(name);
   if (nameError) return { ok: false, error: nameError };
+  // The Google card alone writes these entries (server/google-connection.ts); a bot may still pick one by its name. A server
+  // someone set up under such a name before it was kept stays theirs to change.
+  if (isGoogleServiceName(name) && !existing) return { ok: false, error: GOOGLE_NAME_KEPT };
   return looksRemote(raw) ? parseRemote(raw, true, existing) : parseStdio(raw, true, existing);
 }
+
+export const GOOGLE_NAME_KEPT = "That name is kept for the Google connection in Plugins. Choose another name.";
 
 /** Minus `enabled`: a bot may never send that switch. */
 const BOT_MCP_SERVER_KEYS = ["command", "args", "env", "type", "url", "headers", "oauth", "resultBudget"] as const;
@@ -506,6 +528,25 @@ export function addDisabledMcpServer(
   return { ok: true, name, server: parsed.server, next: { ...current, [name]: parsed.server } };
 }
 
+/** What a bot's own selection needs to know of each saved server: its name, whether it is selected-only, and whose it is. */
+export function storedMcpSelectionFacts(raw: Record<string, unknown> | undefined): McpServerSelectionFacts[] {
+  return Object.entries(raw ?? {}).flatMap(([name, value]): McpServerSelectionFacts[] => {
+    const parsed = parseStoredMcpServer(name, value);
+    return parsed.ok ? [mcpSelectionFacts(name, parsed.server)] : [];
+  });
+}
+
+/** Every saved server as the bot's own picker needs it: switch, flag and owner. */
+export function storedMcpPickerServers(raw: Record<string, unknown> | undefined): McpPickerServer[] {
+  return Object.entries(raw ?? {}).flatMap(([name, value]): McpPickerServer[] => {
+    const parsed = parseStoredMcpServer(name, value);
+    return parsed.ok ? [{ ...mcpSelectionFacts(name, parsed.server), enabled: parsed.server.enabled }] : [];
+  });
+}
+
+export const mcpSelectionFacts = (name: string, server: Pick<StoredMcpServer, "optIn" | "bot">): McpServerSelectionFacts =>
+  ({ name, ...(server.optIn ? { optIn: true } : {}), ...(server.bot ? { bot: server.bot } : {}) });
+
 export function listMcpServers(raw: Record<string, unknown> | undefined): McpServerListing[] {
   return Object.entries(raw ?? {}).flatMap(([name, value]): McpServerListing[] => {
     const parsed = parseStoredMcpServer(name, value);
@@ -530,6 +571,8 @@ export function listMcpServers(raw: Record<string, unknown> | undefined): McpSer
         } : {}),
         ...(server.runsOn ? { runsOn: server.runsOn } : {}),
         ...(server.bot ? { bot: server.bot } : {}),
+        ...(server.optIn ? { optIn: true as const } : {}),
+        ...(server.accessPending ? { accessPending: true as const } : {}),
       }];
     }
     return [{
@@ -542,6 +585,8 @@ export function listMcpServers(raw: Record<string, unknown> | undefined): McpSer
       ...(server.runsOn ? { runsOn: server.runsOn } : {}),
       apps: server.apps !== false,
       ...(server.bot ? { bot: server.bot } : {}),
+      ...(server.optIn ? { optIn: true as const } : {}),
+      ...(server.accessPending ? { accessPending: true as const } : {}),
     }];
   });
 }
@@ -579,8 +624,8 @@ export function parseMcpServersImport(
   }
   const names = Object.keys(entries);
   if (names.length === 0) return { ok: false, error: "No servers found in that JSON." };
-  if (names.length > MAX_MCP_SERVERS) {
-    return { ok: false, error: `Import at most ${MAX_MCP_SERVERS} servers at once.` };
+  if (names.length > MAX_MCP_SERVERS_TOTAL) {
+    return { ok: false, error: `Import at most ${MAX_MCP_SERVERS_TOTAL} servers at once.` };
   }
   const servers: Record<string, StoredMcpServer> = {};
   for (const rawName of names) {

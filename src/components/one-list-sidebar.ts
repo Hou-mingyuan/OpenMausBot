@@ -1,10 +1,11 @@
 // The sidebar's side of the one list (src/lib/one-list.ts): the bots laid out in departments for this page, and what a
 // drag, a rename or a delete does with a bot or department that main keeps rather than this page's server.
 import type { Dispatch } from "react";
-import { arrangedEntries, layOneList, leftEntries, placeDepartment, renamedEntries } from "@/lib/one-list";
+import { arrangedEntries, layOneList, leftEntries, pageLevel, placeDepartment, renamedEntries } from "@/lib/one-list";
 import { isPlacedBot, oneListOn, type PlacedBot } from "@/lib/place-rows";
 import { arrangeOneList, usePlacesTogetherPart, type ArrangedBot, type BotHome, type PlacesTogetherState } from "@/lib/places-together";
 import { t } from "@/lib/i18n";
+import { placesListed } from "@/lib/place-list";
 import { api, type Action, type Bot } from "@/state/store";
 
 /** What a drag of the one list does with each bot: this page's server keeps the place of its own bots on the home
@@ -35,19 +36,21 @@ export interface OneList {
   deleteDepartment(name: string, onServer: () => Promise<{ sections: string[] }>): Promise<{ sections: string[] }>;
   /** Makes a department only main holds a department of this page's server, before bots of its own are added to it. */
   realize(name: string): Promise<void> | null;
+  placedCounts(allOwn: readonly Bot[], allPlaced: readonly PlacedBot[]): ReadonlyMap<string, number> | undefined;
 }
 
 type View = { here: BotHome; home: BotHome; arranged: readonly ArrangedBot[]; sections: readonly string[]; ready: boolean };
 let lastView: { state: PlacesTogetherState | null; text: string; view: View | null } = { state: null, text: "", view: null };
 const viewOf = (state: PlacesTogetherState | null): View | null => {
   if (state === lastView.state) return lastView.view;
-  const view = oneListOn(state) ? { here: state!.here, home: state!.home ?? "computer", arranged: state!.arranged ?? [], sections: state!.other?.sections ?? [], ready: state!.other?.state === "ready" } : null;
+  const view = oneListOn(state) && !placesListed(state) ? { here: state!.here, home: state!.home ?? "computer", arranged: state!.arranged ?? [], sections: state!.other?.sections ?? [], ready: state!.other?.state === "ready" } : null;
   const text = JSON.stringify(view);
   lastView = { state, text, view: text === lastView.text ? lastView.view : view };
   return lastView.view;
 };
 
-/** The one list for this page while it is on; null with it off. `own`: this page's bots as the sidebar shows them (search
+/** The one list for this page while it is on; null with it off, and while the sidebar groups by place instead
+ * (src/lib/place-list.ts), where this page's bots are laid out as with it off. `own`: this page's bots as the sidebar shows them (search
  * applied), `placed`: the other place's rows, `ownSections`: this page's server's departments, `loaded`: this page's
  * store has loaded them. */
 export function useOneList(own: Bot[], placed: readonly PlacedBot[], ownSections: readonly string[], dispatch: Dispatch<Action>, loaded: boolean): OneList | null {
@@ -104,5 +107,36 @@ export function useOneList(own: Bot[], placed: readonly PlacedBot[], ownSections
     deleteDepartment: (name, onServer) => (virtual(name) ? Promise.resolve(leave(name)).then(() => ({ sections: [...ownSections] }))
       : onServer().then((answer) => { leave(name); return answer; })),
     realize: (name) => (virtual(name) ? create(name) : null),
+    placedCounts: (allOwn, allPlaced) => {
+      if (mirror) return undefined;
+      const full = layOneList<Bot>({
+        certain: loaded,
+        homeBots: allOwn,
+        homeSections: ownSections,
+        otherBots: allPlaced,
+        arranged,
+        keyOf: (bot) => (isPlacedBot(bot) ? bot.id : keyOf(bot.id)),
+        landing,
+      });
+      const counts = new Map<string, number>();
+      const counted = new Set<string>();
+      for (const candidate of full.bots) {
+        if (!isPlacedBot(candidate) || pageLevel(candidate)) continue;
+        counted.add(candidate.id);
+        const sec = candidate.section?.trim();
+        if (sec) counts.set(sec, (counts.get(sec) ?? 0) + 1);
+      }
+      if (!view.ready) {
+        for (const entry of arranged) {
+          if (!keptKey(entry.key) || counted.has(entry.key)) continue;
+          const sec = entry.section.trim();
+          if (sec && ownSections.includes(sec)) {
+            counted.add(entry.key);
+            counts.set(sec, (counts.get(sec) ?? 0) + 1);
+          }
+        }
+      }
+      return counts;
+    },
   };
 }

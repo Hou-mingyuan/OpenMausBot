@@ -1,5 +1,5 @@
 import { userError, type UserError } from "../user-errors.ts";
-import { withMcpSignIn, type McpOAuthManager } from "../mcp-oauth.ts";
+import { signInTokenOf, withMcpSignIn, type McpOAuthManager } from "../mcp-oauth.ts";
 import { brokeredServer, type BrokerPath } from "../bot-box/broker-probe.ts";
 import { probeMcpServer, sendsCredentials, type McpProbeOptions, type McpProbeResult } from "../mcp-probe.ts";
 import { isRemoteMcpServer, mcpServerLimitError, mcpServerNotFound, parseStoredMcpServer, type McpRunsOn, type StoredMcpServer, type StoredRemoteMcpServer } from "../mcp-registry.ts";
@@ -16,7 +16,7 @@ export interface McpConfigDeps {
   cfg: Pick<AppConfig, "mcpServers" | "postiz">;
   sessions: Pick<SessionRegistry, "isLive">;
   mcpOAuth: McpOAuthManager;
-  teamConnections: Pick<TeamConnectionsHost, "personMcp" | "people">;
+  teamConnections: Pick<TeamConnectionsHost, "personMcp" | "people"> & Partial<Pick<TeamConnectionsHost, "serverAdded">>;
   cloudHome: Pick<CloudHomeConfig, "publicOrigin"> | null;
   fallbackPublicUrl: string | null;
   mcpConfigBusy: BusyFlag;
@@ -28,6 +28,8 @@ export interface McpConfigDeps {
   appCatalog?: Pick<ChatAppsMcp, "probeOptions" | "serverChanged" | "forgetServer"> & Partial<Pick<ChatAppsMcp, "hasApps">>;
   /** A Team Cloud: each member's own key and sign-in for a removed server go with it. */
   forgetPeople?(name: string): void;
+  /** Clear grants after removing a server. Any leftover grants are cleared before its name can be reused. */
+  forgetAccess?(name: string): { ok: true } | { ok: false; error: string };
   /** Whether each command server starts for each bot: checked again when one is added, changed, turned on or restarted. */
   health?: { changed(name: string): void };
   /** A server was added or removed on purpose: a Cloud home's routines wait while every connection is gone. */
@@ -48,7 +50,7 @@ export type McpConfigResult = { status: number; body: Record<string, unknown> } 
 export interface McpConfig {
   /** `keys`: the Vault items this server may read its `vault:<id>` keys from, when a move carries it (else a redeemed ref grants them). */
   add(name: string, server: StoredMcpServer, keys?: readonly string[]): McpConfigResult;
-  replace(name: string, server: StoredMcpServer, keys?: readonly string[]): McpConfigResult;
+  replace(name: string, server: StoredMcpServer, keys?: readonly string[], requireSelectedOnly?: boolean): McpConfigResult;
   /** Several servers at once, all or none; they arrive disabled. `read` runs with the flag held, so another writer is
    * refused for the whole request, its body included. */
   addMany(read: () => Promise<{ servers: Record<string, StoredMcpServer> } | McpConfigRefusal>): Promise<McpConfigResult>;
@@ -97,6 +99,7 @@ const personalHeaderValueRefusal = (personal: string[], name: string, server: St
 
 const MAX_CONCURRENT_MCP_PROBES = 2;
 export const MCP_CONFIG_BUSY = "MCP servers are already being updated.";
+export const MCP_ACCESS_PENDING = "Choosing which bots use this server was not finished, so it stays off. Open its Bots section and save the selection again first.";
 
 export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpConfig {
   const { cfg, mcpOAuth, mcpConfigBusy, mcpServerResponse, mcpPolicyRefusal, persistMcpServers, appCatalog, forgetPeople, health } = deps;
@@ -132,6 +135,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
     const existing = parseStoredMcpServer(name, current[name]);
     return existing.ok ? { current, existing: existing.server } : { result: { status: 400, error: existing.error } as McpConfigResult };
   };
+  const unfinished: McpConfigResult = { status: 409, error: MCP_ACCESS_PENDING, code: "access_pending" };
   const refused = (name: string, server: StoredMcpServer): McpConfigResult | null => {
     const personalRefusal = personalHeaderRefusal(name, server);
     if (personalRefusal) return { status: 400, ...personalRefusal };
@@ -150,6 +154,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       if (refusal) return refusal;
       if (keys) deps.keys?.grant(name, keys);
       persistMcpServers({ ...current, [name]: server });
+      deps.teamConnections.serverAdded?.(name, server);
       appCatalog?.serverChanged(name);
       health?.changed(name);
       deps.connectionsChanged?.("added");
@@ -172,12 +177,16 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       const blocked = names.filter((name) => mcpPolicyRefusal(name, servers[name] as object));
       if (blocked.length) return { status: 403, error: `${mcpPolicyRefusal(blocked[0]!, servers[blocked[0]!] as object)} Not approved: ${blocked.join(", ")}.`, code: "managed_policy" };
       persistMcpServers({ ...current, ...servers });
+      for (const name of names) deps.teamConnections.serverAdded?.(name, servers[name]!);
       deps.connectionsChanged?.("added");
       return announced({ status: 201, body: { ...mcpServerResponse(), added: names } });
     }),
-    replace: (name, server, keys) => write(() => {
+    replace: (name, server, keys, requireSelectedOnly) => write(() => {
       const found = stored(name);
       if (!found.existing) return found.result!;
+      if (requireSelectedOnly && (found.existing.optIn !== true || found.existing.bot || server.optIn !== true || server.bot)) {
+        return { status: 409, error: "This server's bot selection changed. Choose its bots before replacing the server.", code: "mcp_access_changed" };
+      }
       if (server.bot !== found.existing.bot) {
         const { [name]: _replaced, ...others } = found.current;
         const limit = mcpServerLimitError(others, [server]);
@@ -185,6 +194,8 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       }
       const refusal = refused(name, server);
       if (refusal) return refusal;
+      const placed = ({ bot, runsOn }: StoredMcpServer) => JSON.stringify([bot, runsOn]);
+      if (found.existing.accessPending && (server.enabled || placed(server) !== placed(found.existing))) return unfinished;
       if (keys) deps.keys?.grant(name, keys);
       persistMcpServers({ ...found.current, [name]: server });
       appCatalog?.forgetServer(name);
@@ -204,6 +215,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       const found = stored(name);
       if (!found.existing) return found.result!;
       if (enabled) {
+        if (found.existing.accessPending) return unfinished;
         const refusal = mcpPolicyRefusal(name, found.existing);
         if (refusal) return { status: 403, error: refusal, code: "managed_policy" };
       }
@@ -232,6 +244,8 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       const next = { ...current };
       delete next[name];
       persistMcpServers(next);
+      const cleared = deps.forgetAccess?.(name);
+      if (cleared && !cleared.ok) console.warn(cleared.error);
       deps.keys?.forgetServer(name);
       mcpOAuth.forget(name);
       forgetPeople?.(name);
@@ -244,6 +258,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       if (raw === undefined) return { status: 404, error: mcpServerNotFound(name) };
       const parsed = parseStoredMcpServer(name, raw);
       if (!parsed.ok) return { status: 400, error: parsed.error };
+      if (parsed.server.accessPending) return unfinished;
       const { runsOn } = parsed.server;
       if (runsOn) return deps.testElsewhere ? deps.testElsewhere(name, { ...parsed.server, runsOn }, lender ?? null, signal) : { status: 409, error: runsElsewhere(runsOn) };
       if (mcpProbesInFlight >= MAX_CONCURRENT_MCP_PROBES) {
@@ -254,11 +269,11 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
         let target = parsed.server;
         let oauth = mcpOAuth;
         const personal = deps.teamConnections.personMcp().includes(name);
-        if (personal && isRemoteMcpServer(target) && !target.oauth && Object.keys(target.headers).length > 0) {
-          const own = person?.(target.url);
-          if (!own) return { status: 403, ...userError("serverError.mcp.testSignInFirst") };
-          oauth = own.oauth;
-          target = { ...target, headers: own.key ? { [own.key.header]: own.key.value } : {} };
+        if (personal && isRemoteMcpServer(target)) {
+          const own = person?.(target.url), takesKey = !target.oauth && Object.keys(target.headers).length > 0;
+          if (!own && takesKey) return { status: 403, ...userError("serverError.mcp.testSignInFirst") };
+          if (own) oauth = own.oauth;
+          if (own?.key || takesKey) target = { ...target, headers: own?.key ? { [own.key.header]: own.key.value } : {} };
         } else if (!personal && isRemoteMcpServer(target)) {
           target = { ...target, headers: { ...target.headers, ...postizKeyHeaders(cfg.postiz, name, target) } };
         }
@@ -280,13 +295,35 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
         }
         const options = { tryReadOnlyTool: true, ...(personal ? {} : appCatalog?.probeOptions(name, cataloged) ?? {}), ...(asBot ? { asBot } : isRemoteMcpServer(target) ? {} : { asBot: deps.probeAs?.(target) ?? {} }) };
         const viaBots = isRemoteMcpServer(target) ? deps.botsPath?.() ?? null : null;
-        const result = viaBots && isRemoteMcpServer(target)
-          ? await probeAsBots(viaBots, name, target, signal, options)
-          : await probeMcpServer(target, undefined, signal, options);
-        if (!result.ok && result.auth === "required" && isRemoteMcpServer(target)) {
+        const probe = (server: typeof target) => viaBots && isRemoteMcpServer(server)
+          ? probeAsBots(viaBots, name, server, signal, options)
+          : probeMcpServer(server, undefined, signal, options);
+        if (stored(name).existing?.accessPending) return unfinished;
+        let result = await probe(target);
+        const refused = () => !result.ok && result.auth === "required";
+        let freshBearerRefused = false;
+        if (refused() && isRemoteMcpServer(target)) {
           // Only a Bearer we sent and the server refused drops the sign-in; a probe that sent none must not sign anyone out.
-          if (sentSignIn) oauth.markNeedsSignIn(name, target.url);
-          else oauth.requireSignIn(name, target.url);
+          // A refused Bearer is renewed first, as on a real call: a server can end an access token before the expiry it gave.
+          // Twice at most: the first refusal may only find that a renewal under way had replaced the Bearer already.
+          for (let tries = 0; sentSignIn && refused() && tries < 2; tries++) {
+            const refusal = await oauth.tokenRefused(name, target.url, signInTokenOf(target.headers));
+            freshBearerRefused = refusal === "again" && tries > 0;
+            const renewed = refusal === "refreshed" ? (await withMcpSignIn({ [name]: target }, oauth))[name] : undefined;
+            if (!renewed) break;
+            target = { ...renewed, enabled: target.enabled } as typeof target;
+            result = await probe(target);
+            freshBearerRefused = refused() && tries > 0;
+          }
+          if (!sentSignIn) oauth.requireSignIn(name, target.url);
+          // Google refuses a fresh token when its app was not made for an AI agent: signing in again would not help, and
+          // the sign-in serves every Google service, so it stays and the Google card says what to change.
+          else if (freshBearerRefused && !oauth.isGoogleService(name, target.url)) oauth.markNeedsSignIn(name, target.url);
+        }
+        // A Bearer renewed after the refusal and refused again is the app's refusal, and a probe that worked clears it. A
+        // Test inside the renewal cooldown sent the same Bearer again, so it says nothing either way and keeps what is known.
+        if (sentSignIn && isRemoteMcpServer(target) && oauth.isGoogleService(name, target.url) && (freshBearerRefused || result.ok)) {
+          oauth.noteRefused(name, target.url, freshBearerRefused);
         }
         return { status: 200, body: result };
       } finally {

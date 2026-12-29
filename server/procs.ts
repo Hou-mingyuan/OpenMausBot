@@ -10,12 +10,13 @@ import {
   type ExecFileOptions,
   type SpawnOptions,
 } from "node:child_process";
+import { hasWindowsCapture, stopCapturedWindowsChildren } from "./windows-cli-tree.ts";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 import { basename, dirname, join, resolve } from "node:path";
 import { botBox, type WrappedSpawn } from "./bot-box/box.ts";
-import { type BoxRequest, under } from "./bot-box/plan.ts";
+import { type BoxRequest, isTurnProjectFolder } from "./bot-box/plan.ts";
 import { homeProgramsDistrusted, serverMayRunFrom, serverPath } from "./bot-box/program-trust.ts";
 import { engineMemory } from "./engine-memory.ts";
 import { engineOwners } from "./engine-owners.ts";
@@ -30,6 +31,7 @@ import { processBudget } from "./process-room.ts";
 import { shortageCode } from "./process-shortage.ts";
 import { inconclusiveMark } from "./harness/probe-hold.ts";
 import { unboxedGitCredential } from "./github/git-credential.ts";
+import type { EngineCliReason } from "../shared/engine-cli-reason.ts";
 
 export function resolveCli(cli: string, args: string[] = [], env?: NodeJS.ProcessEnv): ResolvedSpawn {
   return resolveCliSpawn(cli, args, env);
@@ -239,8 +241,18 @@ function addDescendantsFromEveryProcess(tree: Map<number, string>): void {
   } while (discovered);
 }
 
-function linuxDescendantsStopped(child: ChildProcess): boolean {
-  const tree = [...linuxTrees.get(child) ?? []].filter(([pid]) => pid !== child.pid);
+/** True as well for an exited process that waits to be collected, and for another program that has the number now. */
+function pidInUse(pid: number): boolean {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+}
+
+/** `identify` false: macOS, where reading a process starts `ps`, answers from signal 0 alone, so a pid in use counts as running. */
+function linuxDescendantsStopped(child: ChildProcess, identify = true): boolean {
+  let tree = [...linuxTrees.get(child) ?? []].filter(([pid]) => pid !== child.pid);
+  if (process.platform === "darwin") {
+    tree = tree.filter(([pid]) => pidInUse(pid));
+    if (tree.length > 0 && !identify) return false;
+  }
   let read: (pid: number) => LinuxProcess | null;
   try { read = treeReader(tree.map(([pid]) => pid)); } catch { return false; }
   for (const [pid, start] of tree) {
@@ -288,6 +300,7 @@ function signalLinuxDescendants(child: ChildProcess, value: NodeJS.Signals): voi
     try {
       const current = read(pid);
       if (current?.start === start && current.state !== "Z" && current.state !== "X" && !leftRunning(current)) process.kill(pid, value);
+      else if (process.platform === "darwin") linuxTrees.get(child)?.delete(pid);
     } catch {}
   }
 }
@@ -332,7 +345,7 @@ export type CliOwner = "bot" | "openmausbot";
 /** The bot box (server/bot-box): a `bot` spawn runs in it where it is on; `box` asks for one for another owner, with more
  * paths or the host's network, and `false` keeps a spawn out of it. */
 export interface BoxSpawnOptions {
-  box?: boolean | Pick<BoxRequest, "rw" | "ro" | "net" | "botId" | "botThreads" | "allowEnv" | "relay" | "configured" | "engine">;
+  box?: boolean | Pick<BoxRequest, "rw" | "ro" | "net" | "botId" | "botThreads" | "allowEnv" | "relay" | "configured" | "configuredArgs" | "engine">;
   /** On a Team Cloud, runs in its conversation's engine home though it is not a bot's engine (a keep-warm ping). */
   engineHome?: boolean;
   /** A bot's own work that is not its engine (its browser, a helper engine): memory runs out on it first, as on a `bot`
@@ -345,7 +358,7 @@ export type CliSpawnOptions = SpawnOptions & BoxSpawnOptions;
 export function boxedSpawn(resolved: ResolvedSpawn, opts: CliSpawnOptions, owner: CliOwner, homed: HomedSpawn | null = null): WrappedSpawn | null {
   if (opts.box === false || (owner !== "bot" && !opts.box)) return null;
   const request = typeof opts.box === "object" ? opts.box : {};
-  const home = homed ? { home: homed.home, shared: homed.shared } : {};
+  const home = homed ? { home: homed.home, shared: homed.shared, signInFolders: homed.signInFolders } : {};
   const threadId = engineHomes.thread(), conversationBot = engineHomes.bot();
   const cwd = typeof opts.cwd === "string" ? opts.cwd : undefined;
   const turn = projectFolderTurn(cwd);
@@ -358,9 +371,9 @@ export function boxedSpawn(resolved: ResolvedSpawn, opts: CliSpawnOptions, owner
 function projectFolderTurn(cwd: string | undefined): { botId: string; conversationFolder: string } | null {
   const dataDir = botBox.startOptions()?.dataDir, turn = currentTurn();
   if (!cwd || !dataDir || !turn?.botId) return null;
-  const full = resolve(cwd), workspaces = join(resolve(dataDir), "workspaces"), conversations = join(resolve(dataDir), "task-workspaces");
-  if (under(full, conversations) || (dirname(full) === workspaces && basename(full) !== turn.botId) || full === workspaces) return null;
-  return { botId: turn.botId, conversationFolder: join(conversations, turn.botId, turn.threadId) };
+  const root = resolve(dataDir);
+  if (!isTurnProjectFolder(resolve(cwd), root, turn.botId)) return null;
+  return { botId: turn.botId, conversationFolder: join(root, "task-workspaces", turn.botId, turn.threadId) };
 }
 
 /** What the audience rule gives a box in `cwd` now, as a key (null off a team or with the box off): a process kept
@@ -373,17 +386,14 @@ export function boxAudienceKey(cwd: string): string | null {
 
 /** What a process several conversations share must be boxed with to serve `cwd` (null with the box off): all of the bot's
  * conversation folders for a conversation folder (task-workspaces/<bot>/<thread>, BoxRequest.botThreads), on a Team
- * Cloud only those its audience may read (BoxAudience.threads), else `cwd`. */
+ * Cloud only those its audience may read (BoxAudience.threads), or a project folder and its turn's conversation. */
 export function sharedBoxScope(cwd: string): string | null {
   if (!botBox.enabled()) return null;
-  const parent = dirname(resolve(cwd));
-  if (basename(dirname(parent)) !== "task-workspaces") {
-    // Another bot's turn in the same project folder has that bot's folder in its box, so it never shares this process;
-    // nor does another conversation's turn in the bot's own folder, whose box has only its own conversation's uploads.
-    const turn = projectFolderTurn(cwd);
-    if (!turn) return resolve(cwd);
-    return `${resolve(cwd)}#${basename(resolve(cwd)) === turn.botId ? turn.conversationFolder : turn.botId}`;
-  }
+  const full = resolve(cwd), turn = projectFolderTurn(cwd);
+  // A project box mounts only the starting conversation's uploads, even for two chats with the same bot.
+  if (turn) return `${full}#${turn.conversationFolder}`;
+  const parent = dirname(full);
+  if (basename(dirname(parent)) !== "task-workspaces") return full;
   const threadId = engineHomes.thread(), conversationBot = engineHomes.bot();
   const threads = botBox.sharedThreadsKey({ cwd, ...(threadId ? { threadId } : {}), ...(conversationBot ? { conversationBot } : {}) });
   return threads ? `${parent}#${createHash("sha256").update(threads).digest("hex").slice(0, 16)}` : parent;
@@ -565,8 +575,9 @@ function cutOffError(cli: string, timeout: number | undefined): Error {
 
 export const CLI_VERSION_TIMEOUT_MS = 30_000;
 
-/** `busy`: the check could not finish (probe-hold.ts), which says nothing about whether the CLI is installed. */
-export function cliVersionReader(cli: string): (err: Error | null, stdout: string) => { version: string } | { reason: string; busy?: true } {
+/** `busy`: the check could not finish (probe-hold.ts), which says nothing about whether the CLI is installed.
+ * `reasonCode`: the English `reason` as a code the desktop app translates. */
+export function cliVersionReader(cli: string): (err: Error | null, stdout: string) => { version: string } | { reason: string; reasonCode?: EngineCliReason; busy?: true } {
   let last: string | null = null;
   return (err, stdout) => {
     const version = err ? "" : stdout.trim();
@@ -575,21 +586,22 @@ export function cliVersionReader(cli: string): (err: Error | null, stdout: strin
     const timedOut = failure?.killed === true && typeof failure.code !== "string";
     if (failure?.code === "ENOENT") {
       last = null;
-      return { reason: `\`${cli}\` CLI not found` };
+      return { reason: `\`${cli}\` CLI not found`, reasonCode: { code: "cli-not-found", params: { cli } } };
     }
     if (failure?.code === "EACCES" || failure?.code === "EPERM") {
       last = null;
-      return { reason: `\`${cli}\` could not run --version. Check its file permissions.` };
+      return { reason: `\`${cli}\` could not run --version. Check its file permissions.`, reasonCode: { code: "cli-version-permission", params: { cli } } };
     }
     if (last && (timedOut || !err || typeof failure?.code === "number")) return { version: last };
     return { reason: timedOut
       ? `\`${cli}\` took longer than ${CLI_VERSION_TIMEOUT_MS / 1000} seconds to answer --version. The machine may be busy; check again.`
-      : !err ? `\`${cli}\` returned no version. Check again.` : `\`${cli}\` could not report its version. Check that it starts in a terminal, then check again.`, ...inconclusiveMark(err) };
+      : !err ? `\`${cli}\` returned no version. Check again.` : `\`${cli}\` could not report its version. Check that it starts in a terminal, then check again.`,
+    reasonCode: timedOut ? { code: "cli-version-slow", params: { cli, seconds: CLI_VERSION_TIMEOUT_MS / 1000 } } : { code: !err ? "cli-version-empty" : "cli-version-no-report", params: { cli } }, ...inconclusiveMark(err) };
   };
 }
 
 /** Node reports a missing cwd as the CLI's own ENOENT, so pass `cwd` to tell a moved folder from a missing CLI. */
-type SpawnFailure = { message: string; setup: boolean; text?: ReturnType<typeof noticeFailure>["text"] };
+export type SpawnFailure = { message: string; setup: boolean; text?: ReturnType<typeof noticeFailure>["text"] };
 
 export function describeSpawnFailure(err: NodeJS.ErrnoException, cli: string, cwd?: string): SpawnFailure {
   const shortage = shortageCode(err);
@@ -601,6 +613,11 @@ export function describeSpawnFailure(err: NodeJS.ErrnoException, cli: string, cw
   }
   if (err.code === "EACCES" || err.code === "EPERM")
     return { message: `\`${cli}\` isn't executable — check its file permissions`, setup: true };
+  if (err.code === "E2BIG")
+    return {
+      message: `\`${cli}\` could not start: this chat's tools and skills come with more settings than this computer lets one program have (E2BIG). Turn off a tool server with very long arguments, or some skills, and try again.`,
+      setup: false,
+    };
   if (err.code === "ENAMETOOLONG")
     return {
       message: `\`${cli}\` received too much launch data for Windows; update this provider or pass its prompt through stdin/a file`,
@@ -618,19 +635,28 @@ export function killCliTree(child: ChildProcess, timeoutMs = 5_000): Promise<boo
   if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) return Promise.resolve(false);
 
   captureCliTree(child);
-  const run = stopCliTree(child, pid, Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 5_000);
+  const root = stopCliTree(child, pid, Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : 5_000);
+  const run = process.platform === "win32" && hasWindowsCapture(child)
+    ? root.then(stopped => stopped && stopCapturedWindowsChildren(child))
+    : root;
   stopping.set(child, run);
   // Remember success, so a delayed caller cannot signal a reused PID/group.
   void run.then((stopped) => { if (!stopped) stopping.delete(child); else engineStopped(child); });
   return run;
 }
 
+const IDENTIFY_EVERY_MS = 250;
+
 async function stopCliTree(child: ChildProcess, pid: number, timeoutMs: number): Promise<boolean> {
   const exited = () => child.exitCode !== null || child.signalCode !== null;
   if (process.platform !== "win32") {
     const group = cliGroups.has(child);
-    const settled = () => {
-      if (!exited() || !linuxDescendantsStopped(child)) return false;
+    let identifiedAt = -Infinity;
+    const settled = (last = false) => {
+      if (!exited()) return false;
+      const identify = last || Date.now() - identifiedAt >= IDENTIFY_EVERY_MS;
+      if (identify) identifiedAt = Date.now();
+      if (!linuxDescendantsStopped(child, identify)) return false;
       if (!group || linuxRootIdentityMatches(child) === false) return true;
       if (linuxRootIdentityMatches(child) === undefined) return false;
       try {
@@ -641,9 +667,10 @@ async function stopCliTree(child: ChildProcess, pid: number, timeoutMs: number):
         return (error as NodeJS.ErrnoException).code === "ESRCH";
       }
     };
-    const signal = (value: NodeJS.Signals) => {
-      captureCliTree(child);
+    const signal = (value: NodeJS.Signals, listed = false) => {
+      if (!listed) captureCliTree(child);
       signalLinuxDescendants(child, value);
+      identifiedAt = Date.now();
       try {
         if (group && (!exited() || linuxRootIdentityMatches(child) === true)) process.kill(-pid, value);
         else if (!group && !exited()) child.kill(value);
@@ -660,15 +687,15 @@ async function stopCliTree(child: ChildProcess, pid: number, timeoutMs: number):
         if (remaining <= 0) {
           // Timers run before libuv's poll phase reads SIGCHLD: a blocked loop reaches the deadline with the exit unread.
           await new Promise((resolve) => setImmediate(resolve));
-          return settled();
+          return settled(true);
         }
-        await exitOrDelay(child, Math.min(25, remaining));
+        await exitOrDelay(child, Math.min(process.platform === "darwin" && exited() ? 5 : 25, remaining));
       }
       return true;
     };
     if (settled()) return true;
     if (exited()) processBudget.noteLateReaped();
-    signal("SIGTERM");
+    signal("SIGTERM", process.platform === "darwin");
     if (await wait(timeoutMs)) return true;
     processBudget.noteForceKilled();
     signal("SIGKILL");
@@ -702,11 +729,11 @@ async function stopCliTree(child: ChildProcess, pid: number, timeoutMs: number):
         return;
       }
       try {
-        child.kill();
+        if (!exited()) child.kill();
       } catch {
       }
       // taskkill /T also fails when one process in the tree could not be stopped; that one may still hold the pipes the CLI
-      // inherited, so "close" never comes. The CLI itself exiting is what counts.
+      // inherited, so "close" never comes. The captured workers are checked separately.
       if (exited()) done(true);
       else child.once("exit", closed);
     });
@@ -732,12 +759,4 @@ export async function waitForExit(child: ChildProcess, ms: number): Promise<bool
   while (!exited() && Date.now() < deadline) await exitOrDelay(child, Math.min(250, deadline - Date.now()));
   if (!exited()) await new Promise((resolve) => setImmediate(resolve));
   return exited();
-}
-
-/** Unix socket on POSIX, named pipe on Windows (Node cannot listen on a filesystem socket path there: EACCES). */
-export function brokerSocketPath(dataDir: string, tag: string): string {
-  return process.platform === "win32"
-    // Named pipes share a global namespace that DATA_DIR cannot isolate.
-    ? `\\\\.\\pipe\\openmausbot-perm-${process.pid}-${tag}`
-    : join(dataDir, `perm-${tag}.sock`);
 }

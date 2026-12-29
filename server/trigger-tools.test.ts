@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { listTriggers, parseTriggerRequest, triggerTarget } from "./trigger-tools.ts";
+import { agentRoutine, listTriggers, parseTriggerRequest, triggerTarget } from "./trigger-tools.ts";
 import type { Routine, RoutineRun } from "./routines.ts";
 import type { WebhookTrigger } from "./webhooks.ts";
 import type { AppTrigger } from "../shared/app-triggers.ts";
-import { addHeldSecretScrubber, redactSecretsInText } from "./redact.ts";
+import { addHeldSecretScrubber, HELD_SECRET_MASK, redactSecretsInText } from "./redact.ts";
 
 const now = Date.parse("2026-10-17T10:00:00Z");
 const routine = (id: string, botId: string, prompt = "Summarize the inbox."): Routine => ({
@@ -20,6 +20,12 @@ const run = (id: string, routineId: string, botId: string, output = "done"): Rou
 });
 
 describe("listTriggers", () => {
+  it("shows a blocked reset without promising a run or disclosing unrelated host paths", () => {
+    const item: Routine = { ...routine("r1", "bot-a"), schedule: { type: "limit_reset", engine: "claude", at: null, repeat: "once" }, nextRunAt: null, warning: "private path" };
+    expect(agentRoutine(item).schedule).toMatchObject({ at: expect.stringContaining("not known yet") });
+    expect(agentRoutine({ ...item, resetWarning: "Choose a time" }).schedule).toMatchObject({ at: "Choose a time" });
+  });
+
   it.each(["schedule", "webhook", "app_event"])("reads complete %s instructions only for an owned trigger id", (kind) => {
     const prompt = "Review the queue.\n".repeat(250) + "Keep this final instruction.";
     const input = {
@@ -48,6 +54,31 @@ describe("listTriggers", () => {
       expect(JSON.stringify(full)).not.toContain(secret);
       expect(JSON.stringify(full)).not.toContain("fixture-password");
       expect(listTriggers(input).triggers![0]!.instructionsRedacted).toBe(true);
+    } finally { remove(); }
+  });
+
+  it("gives a script's code and args with their secrets hidden, saying so, and keeps the saved script whole", () => {
+    const secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB";
+    const code = `const r = await fetch("https://api.github.com/x", { headers: { authorization: "Bearer ${secret}" } }); return;`;
+    const scripted = { ...routine("r1", "bot-a"), script: { code, args: { token: secret, repo: "web" }, sha256: "a".repeat(64), uses: ["fetch"] } };
+    const full = listTriggers({ botId: "bot-a", routines: [scripted], webhooks: [], runs: [], timeZone: "UTC", now, triggerId: "r1" }).trigger! as unknown as { script: { code: string; args: { repo: string }; redacted?: string } };
+    expect(JSON.stringify(full)).not.toContain(secret);
+    expect(full.script).toMatchObject({ args: { repo: "web" }, redacted: expect.stringContaining("hidden here") });
+    expect(full.script.code).toContain("https://api.github.com/x");
+    expect(scripted.script.code).toContain(secret);
+    const plain = listTriggers({ botId: "bot-a", routines: [{ ...scripted, script: { ...scripted.script, code: "return;", args: { repo: "web" } } }], webhooks: [], runs: [], timeZone: "UTC", now, triggerId: "r1" }).trigger! as unknown as { script: object };
+    expect(plain.script).not.toHaveProperty("redacted");
+  });
+
+  it("scrubs a stored run for its own bot only", () => {
+    const remove = addHeldSecretScrubber((text, botId) => botId === "bot-a" ? text.replaceAll("cherry", HELD_SECRET_MASK) : text);
+    try {
+      const runA = run("x1", "r1", "bot-a", "The word is cherry.");
+      const runB = run("x2", "r2", "bot-b", "The word is cherry.");
+      const listedA = listTriggers({ botId: "bot-a", routines: [routine("r1", "bot-a")], webhooks: [], runs: [runA, runB], timeZone: "UTC", now });
+      const listedB = listTriggers({ botId: "bot-b", routines: [routine("r2", "bot-b")], webhooks: [], runs: [runA, runB], timeZone: "UTC", now });
+      expect(JSON.stringify(listedA)).not.toContain("cherry");
+      expect(JSON.stringify(listedB)).toContain("The word is cherry.");
     } finally { remove(); }
   });
 
@@ -87,6 +118,13 @@ describe("listTriggers", () => {
     expect(one.trigger!.recentFires).toHaveLength(10);
     expect(listTriggers({ botId: "bot-b", triggerId: "r1", routines: [routine("r1", "bot-a")], webhooks: [], runs, timeZone: "UTC", now }).error)
       .toContain("No trigger with that id belongs to this bot");
+  });
+
+  it("does not show a moved routine's runs from its previous bot", () => {
+    const runs = [run("x1", "r1", "bot-a", "new bot output"), run("x0", "r1", "bot-b", "old bot output")];
+    const one = listTriggers({ botId: "bot-a", triggerId: "r1", routines: [routine("r1", "bot-a")], webhooks: [], runs, timeZone: "UTC", now });
+    expect(one.trigger!.recentFires!.map((fire) => fire.id)).toEqual(["x1"]);
+    expect(JSON.stringify(one)).not.toContain("old bot output");
   });
 });
 

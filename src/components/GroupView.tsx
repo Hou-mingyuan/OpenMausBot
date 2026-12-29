@@ -1,9 +1,10 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { activeLocale, t } from "@/lib/i18n";
+import { groupDisplayName } from "@/lib/group-name";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { t } from "@/lib/i18n";
+import { useActiveLocale } from "@/lib/use-active-locale";
 import { useShowThreads } from "@/lib/thread-preferences";
 import { Square } from "lucide-react";
 import {
-  useStore,
   formatTime,
   openRoomThread,
   openThread,
@@ -11,11 +12,12 @@ import {
   type Group,
   type Message,
 } from "@/state/store";
-import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
-import { useStoreRef } from "@/state/store-ref"; import { localSystemVoiceActive } from "@/lib/local-voice";
+import { sameFields, sameItems, useStoreDispatch, useStoreSelector } from "@/state/store-select";
+import { useStoreRef } from "@/state/store-ref"; import { useLeftOutThreads } from "@/state/use-left-out-threads"; import { localSystemVoiceActive } from "@/lib/local-voice";
 import { RoomTextMessage } from "./RoomTextMessage";
 import { BotAvatar } from "./Avatar";
 import { ScreenFrame } from "./ScreenFrame";
+import { TranscriptImageQueueProvider } from "./TranscriptImageQueue";
 import { RoomHoldsBanner } from "./RoomHoldsBanner";
 import { ThreadChip } from "./ThreadChip";
 import { ToolActivity } from "./ToolActivity";
@@ -23,6 +25,7 @@ import { TurnPresence } from "./TurnPresence";
 import { showToolCallsEnabled } from "@/lib/feature-flags";
 import { CompactionChip, DigestChip } from "./DigestChip";
 import { roomActivityVisible } from "@/lib/room-activity";
+import { roomItems, roomTailAnchor } from "./chat-bubble";
 import { StatusActivityRow } from "@/components/StatusActivityRow";
 import { botTextShowsSpeaker, laterTextOwns, runShowsSpeaker } from "@/lib/room-speaker"; import { roomAddressees } from "@/lib/room-addressees";
 import { defaultResponderName, groupResponseHint, jevRoomRoutingOn } from "@/lib/group-routing";
@@ -30,7 +33,7 @@ import { FailedTurnRow, MessageBoundary } from "./ChatView";
 import { useAdvancedMode } from "@/lib/interface-mode";
 import { useCanReact } from "./Reactions";
 import { ClusterLabel } from "./RoomClusterLabel";
-import { PHONE_LAYOUT, useMediaQuery } from "@/lib/use-media-query";
+import { PHONE_LAYOUT, useMediaQuery } from "@/lib/use-media-query"; import { useOnline } from "@/lib/use-online";
 import { CancelledTurnRow } from "./CancelledTurnRow";
 import { isCancelledTranscriptRow } from "../../shared/client-cancel";
 import { roomRetryRequest } from "@/lib/room-retry";
@@ -54,7 +57,7 @@ import { GroupCallOverlay } from "./GroupCallView";
 import { ApprovalCard } from "./ApprovalCard";
 import { isQuestionCard, QuestionCard } from "./QuestionCard";
 import { ManageMembersPanel } from "./ManageMembersPanel";
-import { groupActivityRuns, isStatusActivity, roomTurnFolds } from "@/lib/activity-runs";
+import { isStatusActivity, roomTurnFolds } from "@/lib/activity-runs";
 import { TurnNarrationRun } from "./TurnNarrationRun";
 import { ActivityRun } from "./ActivityRun";
 import { cn } from "@/lib/cn";
@@ -67,7 +70,7 @@ import { useTranscriptViewport } from "@/hooks/use-transcript-viewport"; import 
 import { useUnreadDivider } from "@/hooks/use-unread-divider";
 import { unreadMessageIds } from "@/lib/unread-divider";
 import { NewMessagesDivider } from "./NewMessagesDivider";
-import { appendDraftAttachments, useReplyDraft } from "@/lib/drafts";
+import { addCitationToDraft, useReplyDraft } from "@/lib/drafts";
 import { latestFailure, latestReply, type TranscriptSnapshot } from "@/lib/transcript-announcer";
 import { pendingApprovals } from "./PendingApproval";
 import { DataResultChip } from "./DataResultChip"; import { PublishedPageCard } from "./PublishedPageCard"; import { LazyTemplateChatCard } from "./lazy-overlays"; import { RoomRichRow } from "./RichMessageRow";
@@ -76,19 +79,28 @@ import { dayLabel, localDay } from "@/lib/transcript-derivations";
 import { roomThreadSpeakerId, roomThreadWorking } from "@/lib/room-threads";
 import { RoomQueueList } from "./RoomQueueList";
 import { JumpToLatestButton } from "./JumpToLatestButton";
-import { HandoffChip } from "./HandoffReply"; import { TeammateChip } from "./TeammateChip"; import { useTeammates } from "@/state/team-people";
+import { HandoffChip } from "./HandoffReply"; import { TeammateChip } from "./TeammateChip"; import { RefusedHandoffChip } from "./RefusedHandoffChip"; import { useTeammates } from "@/state/team-people";
 import { RoomWorkingFolder } from "./RoomWorkingFolder";
 import { RoomBulletin } from "./RoomBulletin";
 import { RoomHeader } from "./RoomHeader";
 import { useChatFindRequests, useChatFindShortcut } from "@/lib/chat-find";
 import { simpleRoomHeader } from "@/lib/room-panel";
 import { transcriptRowKeys } from "@/lib/transcript-row-keys";
+import { useSpeakerViewer } from "@/lib/cloud-guest";
+import { useTeamShell } from "@/lib/team-shell";
+import { TEAM_STACKED } from "./chat-bubble";
+import { DaySeparator } from "./DaySeparator";
+import { groupIntro } from "./team/group-intro";
+import { groupLines } from "./team/group-lines";
+import { GroupHeader } from "./team/PeopleHeader";
+import { Said } from "./team/Said";
+import { TeamRoomMessage } from "./team/TeamRoomMessage";
 
-export const RoomToolChip = memo(function RoomToolChip({ message, roomId, threadId, live = false }: { message: Message; roomId?: string; threadId?: string; live?: boolean; /** Drawn again in a new language. */ locale?: string }) {
+export const RoomToolChip = memo(function RoomToolChip({ message, roomId, threadId, live = false, subagents = [] }: { message: Message; roomId?: string; threadId?: string; live?: boolean; /** Drawn again in a new language. */ locale?: string; subagents?: readonly import("../../shared/subagents").SubagentRecord[] }) {
   const bots = useStoreSelector((s) => s.bots), instances = useStoreSelector((s) => s.instances), dispatch = useStoreDispatch(), store = useStoreRef();
   const tool = message.tool;
   if (!tool) return null;
-  if (message.threadRef) return <ThreadChip message={message} threadId={threadId} />; if (message.relay) return <TeammateChip message={message} />;
+  if (message.threadRef) return <ThreadChip message={message} threadId={threadId} />; if (message.relay) return <TeammateChip message={message} />; if (message.handoffRefused) return <RefusedHandoffChip message={message} />;
   if (failedTurnCause(tool.name) !== null) {
     return <FailedTurnRow tool={tool} engine={botEngine(bots.find((b) => b.id === message.from?.botId), instances)} botId={message.from?.botId} messageAt={message.at} />;
   }
@@ -96,7 +108,7 @@ export const RoomToolChip = memo(function RoomToolChip({ message, roomId, thread
   if (comm && comm.groupId !== roomId) {
     return <HandoffChip message={message} bots={bots} threadId={threadId} title={t("room.openBot", { name: comm.withName })} onClick={() => openRoomThread(dispatch, comm, store.state().groups)} />;
   }
-  if (!comm) return <ToolActivity tool={tool} live={live} source={threadId ? { threadId, messageId: message.id } : undefined} />;
+  if (!comm) return <ToolActivity tool={tool} live={live} source={threadId ? { threadId, messageId: message.id } : undefined} subagents={subagents} />;
   return (
     <div className="flex justify-start">
       <div
@@ -111,6 +123,14 @@ export const RoomToolChip = memo(function RoomToolChip({ message, roomId, thread
     </div>
   );
 });
+
+// One shared empty list: a fresh [] makes every memoized chip redraw on each transcript change.
+const NO_SUBAGENTS: readonly import("../../shared/subagents").SubagentRecord[] = [];
+const subagentsOf = (messages: readonly Message[], step: Message) => {
+  const matches = messages.filter((candidate) =>
+    candidate.kind === "subagent" && candidate.turnId === step.turnId && candidate.subagent?.parentItemId === step.tool?.itemId);
+  return matches.length ? matches.map((candidate) => candidate.subagent!) : NO_SUBAGENTS;
+};
 
 /** A text message's speaker; one still streaming names whom it @-mentions as its words arrive. */
 function TextSpeakerLabel({ threadId, message, bot, members, transcript, teammates, locale }: { threadId: string; message: Message; bot?: Bot; members: Bot[]; transcript: Message[]; teammates: Parameters<typeof roomAddressees>[3]; locale: string }) {
@@ -128,6 +148,7 @@ export const Transcript = memo(function Transcript({
   emergingId,
   unreadDividerId = null,
   unreadDividerFading = false,
+  timestampBelow = false,
   onReply,
 }: {
   group: Group;
@@ -139,6 +160,7 @@ export const Transcript = memo(function Transcript({
   emergingId?: string | null;
   unreadDividerId?: string | null;
   unreadDividerFading?: boolean;
+  timestampBelow?: boolean;
   onReply: (message: Message) => void;
 }) {
   const dispatch = useStoreDispatch(), store = useStoreRef(), config = useStoreSelector((s) => s.config), focus = useStoreSelector((s) => s.focusMessage);
@@ -147,11 +169,10 @@ export const Transcript = memo(function Transcript({
   const showToolCalls = showToolCallsEnabled(config);
   const canReact = useCanReact(group.threadId); const teammatePeers = useTeammates().peers;
   const memberOf = (id?: string) => members.find((b) => b.id === id), speakingNow = roomThreadSpeakerId(group, group.threadId);
+  useLeftOutThreads(saved.map((message) => message.routineRun?.executionThreadId && message.from ? { botId: message.from.botId, threadId: message.routineRun.executionThreadId } : undefined));
   const messages = useLiveTranscriptLayout(group.threadId, saved, transcript, useMemo(() => roomLiveSpeaker(members, speakingNow), [members, speakingNow]));
   const folds = useMemo(() => roomTurnFolds(messages), [messages, locale]);
-  const items = useMemo(() => groupActivityRuns(messages.filter(message =>
-    !folds.hiddenIds.has(message.id) &&
-    (message.kind !== "activity" || roomActivityVisible(message, showToolCalls)))), [messages, showToolCalls, folds]);
+  const items = useMemo(() => roomItems(messages, showToolCalls, folds.hiddenIds), [messages, showToolCalls, folds]);
   const newestMessageId = messages.at(-1)?.id;
   const newestUserMessageId = [...messages].reverse().find((message) => message.role === "user")?.id;
   const roomBusy = roomThreadWorking(group, group.threadId);
@@ -183,14 +204,26 @@ export const Transcript = memo(function Transcript({
   }, [dispatch, group.id, group.threadId, retryRequest, roomBusy]);
   const focusedId = focus && !focus.consumed && focus.threadId === group.threadId ? focus.messageId : null;
   const byId = useMemo(() => new Map(transcript.map((message) => [message.id, message])), [transcript]);
-  const textRow = (message: Message, emerging: boolean, eager: boolean) => (
-    <RoomTextMessage groupId={group.id} threadId={group.threadId} dm={Boolean(group.dm)} pinned={group.pinnedMessageId === message.id} working={roomBusy}
+  const shell = useTeamShell() && !group.dm, viewer = useSpeakerViewer();
+  const textRow = (message: Message, emerging: boolean, eager: boolean, join = { above: false, below: false }) => shell ? (
+    <TeamRoomMessage groupId={group.id} threadId={group.threadId} pinned={group.pinnedMessageId === message.id}
+      message={message} members={members} replyTarget={message.replyToId ? byId.get(message.replyToId) : undefined} joinAbove={join.above} joinBelow={join.below}
+      emerging={emerging} eager={eager} onReply={onReply} canReact={canReact} phone={phone} locale={locale} localVoice={localVoice} />
+  ) : (
+    <RoomTextMessage groupId={group.id} threadId={group.threadId} dm={Boolean(group.dm)} pinned={group.pinnedMessageId === message.id} working={roomBusy} timestampBelow={timestampBelow}
       message={message} members={members} replyTarget={message.replyToId ? byId.get(message.replyToId) : undefined}
       emerging={emerging} eager={eager} onReply={onReply} canReact={canReact} phone={phone} locale={locale} localVoice={localVoice} />
   );
   const unreadIds = useMemo(() => unreadMessageIds(messages, unreadDividerId), [messages, unreadDividerId]);
   // A send keeps one row from its optimistic stand-in to the server's copy (lib/transcript-row-keys).
   const rowKeys = useMemo(() => transcriptRowKeys(messages), [messages]);
+  const lines = useMemo(() => shell ? groupLines(items, { viewer, bots: members, showsSteps: showToolCalls, unreadIds }) : null, [shell, items, viewer, members, showToolCalls, unreadIds]);
+  const today = localDay(Date.now());
+  const day = (at: number) => shell ? <DaySeparator at={at} today={today} simple /> : (
+    <div className="py-3 text-center text-[13px] text-ink-secondary">
+      {dayLabel(at)} {formatTime(at)}
+    </div>
+  );
   let dividerPlaced = false;
   const dividerAbove = (rows: readonly Message[]) => {
     if (!unreadIds || dividerPlaced || !rows.some((row) => unreadIds.has(row.id))) return null;
@@ -203,29 +236,26 @@ export const Transcript = memo(function Transcript({
         const previous = items[i - 1];
         const prev = previous && (previous.kind === "run" ? previous.messages.at(-1) : previous.message);
         const first = item.kind === "run" ? item.messages[0] : item.message;
-        const newDay = !prev || localDay(prev.at) !== localDay(first.at);
+        const line = lines?.[i], newDay = line ? line.stamped : !prev || localDay(prev.at) !== localDay(first.at);
+        const said = (content: ReactNode) => !line || line.voice === "own" ? content : <Said who={line.voice} opens={line.opens}>{content}</Said>;
         const divider = dividerAbove(item.kind === "run" ? item.messages : [item.message]);
         if (item.kind === "run") {
           if (!showToolCalls) return divider && <div key={item.id} className="contents">{divider}</div>;
           const cluster = runShowsSpeaker(items, i, showToolCalls);
           return (
             <div key={item.id} className="contents">
-              {newDay && (
-                <div className="py-3 text-center text-[13px] text-ink-secondary">
-                  {dayLabel(first.at)} {formatTime(first.at)}
-                </div>
-              )}
+              {newDay && day(first.at)}
               {divider}
-              {first.from && cluster && (
+              {!shell && first.from && cluster && (
                 <ClusterLabel bot={memberOf(first.from.botId)} name={first.from.name} color={first.from.color} locale={locale} />
               )}
-              <ActivityRun messages={item.messages} forceOpen={item.messages.some((step) => step.id === focusedId)}>
+              {said(<ActivityRun messages={item.messages} forceOpen={item.messages.some((step) => step.id === focusedId)}>
                 {item.messages.map((step) => (
                   <div key={step.id} className="contents" data-mid={step.id}>
-                    <RoomToolChip message={step} threadId={group.threadId} live={liveTools.has(step.id)} locale={locale} />
+                    <RoomToolChip message={step} threadId={group.threadId} live={liveTools.has(step.id)} locale={locale} subagents={subagentsOf(messages, step)} />
                   </div>
                 ))}
-              </ActivityRun>
+              </ActivityRun>)}
             </div>
           );
         }
@@ -280,7 +310,7 @@ export const Transcript = memo(function Transcript({
             </div>
           ) : m.kind === "activity" && m.tool ? (
             roomActivityVisible(m, showToolCalls) ? (
-              m.dataResult ? <DataResultChip message={m} /> : isStatusActivity(m) ? <StatusActivityRow message={m} /> : <RoomToolChip message={m} roomId={group.id} threadId={group.threadId} live={liveTools.has(m.id)} locale={locale} />
+              m.dataResult ? <DataResultChip message={m} /> : isStatusActivity(m) ? <StatusActivityRow message={m} /> : <RoomToolChip message={m} roomId={group.id} threadId={group.threadId} live={liveTools.has(m.id)} locale={locale} subagents={subagentsOf(messages, m)} />
             ) : null
           ) : m.kind === "screen" ? (
             <ScreenFrame threadId={group.threadId} message={m} />
@@ -288,27 +318,23 @@ export const Transcript = memo(function Transcript({
             <CompactionChip message={m} />
           ) : m.kind === "digest" ? (
             showToolCalls ? <DigestChip message={m} /> : null
-          ) : (m.kind === "app" || m.kind === "widget") && m.from ? <RoomRichRow message={m} from={m.from} threadId={group.threadId} /> : m.template ? <LazyTemplateChatCard message={m} /> : m.publishedPage ? <PublishedPageCard message={m} /> : m.kind === "text" && (m.text || m.attachments?.length || isLiveReply(m)) ? (
+          ) : (m.kind === "app" || m.kind === "widget") && m.from ? <RoomRichRow message={m} from={m.from} threadId={group.threadId} groupId={group.id} /> : m.template ? <LazyTemplateChatCard message={m} /> : m.publishedPage ? <PublishedPageCard message={m} /> : m.kind === "text" && (m.text || m.attachments?.length || isLiveReply(m)) ? (
             !user && isPureLeakedSystemHarnessMessage(m.text) && !m.attachments?.length ? null : (
-              textRow(m, m.id === emergingId, m.id === newestMessageId || m.id === newestUserMessageId)
+              textRow(m, m.id === emergingId, m.id === newestMessageId || m.id === newestUserMessageId, line?.join)
             )
           ) : null;
         if (!row) return divider && <div key={rowKeys.get(m.id) ?? m.id} className="contents">{divider}</div>;
         const fold = folds.byTerminalId.get(m.id);
         return (
           <div key={rowKeys.get(m.id) ?? m.id} className="contents" data-mid={m.id}>
-            {newDay && (
-              <div className="py-3 text-center text-[13px] text-ink-secondary">
-                {dayLabel(m.at)} {formatTime(m.at)}
-              </div>
-            )}
+            {newDay && day(m.at)}
             {divider}
-            {m.from && m.kind === "text" && botTextShowsSpeaker(items, i) ? (
+            {shell ? null : m.from && m.kind === "text" && botTextShowsSpeaker(items, i) ? (
               <TextSpeakerLabel threadId={group.threadId} message={m} bot={memberOf(m.from.botId)} members={members} transcript={transcript} teammates={teammatePeers} locale={locale} />
             ) : m.from && !user && m.kind !== "text" && newCluster && !(m.kind === "activity" && m.comm) && !laterTextOwns(items, i, m.from.botId, m.at) && (
               <ClusterLabel bot={memberOf(m.from.botId)} name={m.from.name} color={m.from.color} locale={locale} />
             )}
-            {fold && (
+            {said(<>{fold && (
               <TurnNarrationRun
                 label={fold.label}
                 forceOpen={fold.messages.some((note) => note.id === focusedId)}
@@ -318,7 +344,7 @@ export const Transcript = memo(function Transcript({
                 ))}
               </TurnNarrationRun>
             )}
-            {isLiveReply(m) ? <StreamingReplyContext value>{row}</StreamingReplyContext> : row}
+            <StreamingReplyContext value={isLiveReply(m)}>{row}</StreamingReplyContext></>)}
           </div>
         );
       })}
@@ -327,7 +353,16 @@ export const Transcript = memo(function Transcript({
 });
 
 export function GroupView({ group, inForkPanel = false, bare = false }: { group: Group; inForkPanel?: boolean; /** Beside the room's feed: no header or bulletin of its own. */ bare?: boolean }) {
-  const { state, dispatch } = useStore();
+  const state = useStoreSelector(
+    (s) => ({ hasForkPanel: Boolean(s.forkPanel), error: s.error, notice: s.notice, config: s.config }),
+    sameFields,
+  );
+  const locale = useActiveLocale();
+  const members = useStoreSelector(
+    (state) => group.memberIds.map((id) => state.bots.find((b) => b.id === id)).filter((b): b is Bot => Boolean(b)),
+    sameItems,
+  );
+  const dispatch = useStoreDispatch();
   const remoteClient = window.ogb?.remoteClient?.active === true;
   const composerDockRef = useRef<HTMLDivElement>(null);
   const composerDock = useComposerDockPad(composerDockRef);
@@ -348,18 +383,13 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
   const closeMembers = useCallback(() => setMembersOpen(false), []);
   useEffect(() => setFindOpen(false), [group.threadId]);
   useChatFindRequests(group.threadId, findOpen, setFindOpen);
-  useChatFindShortcut(inForkPanel, Boolean(state.forkPanel), setFindOpen);
-
-  const members = useMemo(
-    () => group.memberIds.map((id) => state.bots.find((b) => b.id === id)).filter((b): b is Bot => Boolean(b)),
-    [group.memberIds, state.bots],
-  );
+  useChatFindShortcut(inForkPanel, state.hasForkPanel, setFindOpen);
   const speaker = members.find((b) => b.id === group.busyBotId);
   const threadWorking = roomThreadWorking(group, group.threadId);
   const threadSpeakerId = roomThreadSpeakerId(group, group.threadId);
   const threadSpeaker = threadSpeakerId ? members.find((b) => b.id === threadSpeakerId) : undefined;
   const advancedMode = useAdvancedMode();
-  const simpleHeader = simpleRoomHeader({ advanced: advancedMode, remoteClient, group });
+  const simpleHeader = simpleRoomHeader({ advanced: advancedMode, remoteClient, group }), shell = useTeamShell() && !group.dm;
 
   const lastGroupMessage = group.messages.at(-1);
   const toolInFlight = lastGroupMessage?.kind === "activity" && lastGroupMessage.tool?.ok === undefined;
@@ -402,18 +432,19 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
     lastGroupMessage?.kind,
     lastGroupMessage?.from?.botId,
   ]);
-  const presenceVisible = waiting || popping !== null;
+  const online = useOnline(), presenceVisible = (online || !shell) && (waiting || popping !== null);
   const announcement = useMemo((): TranscriptSnapshot => {
     const approval = pendingApprovals(group.messages)[0];
     return {
       busy: threadWorking,
-      reply: latestReply(group.messages, (m) => m.from?.name ?? group.name),
-      failure: latestFailure(group.messages, (m) => m.from?.name ?? group.name),
+      reply: latestReply(group.messages, (m) => m.from?.name ?? groupDisplayName(group)),
+      failure: latestFailure(group.messages, (m) => m.from?.name ?? groupDisplayName(group)),
       approval: approval
-        ? { id: approval.requestId, name: approval.message.from?.name ?? speaker?.name ?? group.name }
+        ? { id: approval.requestId, name: approval.message.from?.name ?? speaker?.name ?? groupDisplayName(group) }
         : undefined,
     };
   }, [group.messages, threadWorking, group.name, speaker?.name]);
+  const toolsShown = showToolCallsEnabled(state.config);
   const presenceSpeaker =
     speaker ?? awaited ?? members.find((member) => member.id === popping?.botId) ?? members[0];
 
@@ -433,7 +464,7 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
   } = useTranscriptViewport({
     ownerId: group.id,
     threadId: group.threadId,
-    messages: group.messages,
+    messages: group.messages, tailAnchor: useMemo(() => roomTailAnchor(group.messages, toolsShown), [group.messages, toolsShown]),
     pinOn: [group.busyBotId, group.working, composerDock.pad],
     hasMore: group.hasMore, rests: staysInView,
   });
@@ -443,15 +474,14 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
   useEffect(() => setMembersOpen(false), [group.id]);
 
   return (
-    <main data-look="chat" className="relative flex h-full min-w-0 flex-1 flex-col bg-app">
-      <ChatBackdrop /><GroupCallOverlay group={group} members={members} />
+    <main data-look="chat" data-team-chat={shell ? "" : undefined} data-with-people={shell ? "" : undefined} className="relative flex h-full min-w-0 flex-1 flex-col bg-app">
+      <ChatBackdrop />
       {membersOpen && !remoteClient && !group.dm && (
         <ManageMembersPanel group={group} onClose={closeMembers} triggerRef={membersTriggerRef} />
       )}
       <GlassScrollFrame className="flex-1 [--glass-tint:var(--color-app)]">
-      {/* z-[25]: below the GroupCallOverlay (z-30). */}
-      <GlassBar edge="top" fade={!advancedMode && !remoteClient} className="z-[25]">
-      {!bare && <RoomHeader
+      <GlassBar edge="top" fade={!advancedMode && !remoteClient} data-chathead-float={shell ? "" : undefined} className="z-[25]">
+      {bare ? null : shell ? <GroupHeader group={group} /> : <RoomHeader
         group={group}
         members={members}
         simple={simpleHeader}
@@ -464,11 +494,11 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
       />}
 
       {findOpen && <ChatFindBar threadId={group.threadId} inForkPanel={inForkPanel} onClose={() => setFindOpen(false)} />}
-      <ChatErrorBanner message={state.error} onDismiss={() => dispatch({ type: "error", message: null })} />
-      <ChatNotice notice={state.notice} />
+      <ChatErrorBanner message={state.error} team={shell} onDismiss={() => dispatch({ type: "error", message: null })} />
+      <ChatNotice notice={state.notice} threadId={group.threadId} />
       <RoomContextWarnings group={group} members={members} />{!remoteClient && !bare && !simpleHeader && <RoomChiefAbsent group={group} />}
 
-      {!bare && !group.dm && !remoteClient && state.config && group.defaultResponder.kind === "auto" && !jevRoomRoutingOn(state.config) && (
+      {!shell && !bare && !group.dm && !remoteClient && state.config && group.defaultResponder.kind === "auto" && !jevRoomRoutingOn(state.config) && (
         <div className="w-full px-5">
           <p data-testid="room-jev-off" className="mb-1 px-2 text-[12px] text-ink-secondary">
             {t("room.responder.jevOffHint", { name: defaultResponderName(group, members) ?? t("room.responder.leadFallback") })}{" "}
@@ -501,18 +531,20 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
 
       <div
         ref={scrollRef}
-        className="glass-scroller h-full overflow-x-hidden overflow-y-auto px-4 [overflow-anchor:none]"
+        className="glass-scroller h-full overflow-x-hidden overflow-y-auto px-4 [overflow-anchor:none]" data-top-fade={shell ? "" : undefined}
+        {...composerDock.cut({ scrollPaddingBottom: composerDock.pad })}
         {...scrollHandlers}
       >
         <div
           ref={transcriptRef}
-          className="glass-scroller-content chat-column relative flex w-full flex-col gap-3"
+          data-simple-rows={shell ? "" : undefined}
+          className="glass-scroller-content chat-column relative flex w-full flex-col gap-3 data-[simple-rows]:gap-5"
           style={{ paddingBottom: composerDock.pad }}
           role="log"
           aria-live="off"
-          aria-label={t("room.aria", { name: group.name })}
+          aria-label={t("room.aria", { name: groupDisplayName(group) })}
         >
-          {group.messages.length === 0 && (
+          {group.messages.length === 0 && (shell ? !bare && <p data-group-intro="" className="px-3 text-[14px] leading-5 text-ink-tertiary">{groupIntro(group, members, state.config?.team?.name ?? "")}</p> :
             <div className="flex flex-1 flex-col items-center justify-center gap-3 py-24 text-center">
               <div className="flex -space-x-2">
                 {members.slice(0, 3).map((b) => (
@@ -527,7 +559,7 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
                   />
                 ))}
               </div>
-              <div className="text-[17px] font-semibold text-ink">{group.name}</div>
+              <div className="text-[17px] font-semibold text-ink">{groupDisplayName(group)}</div>
               <div className="max-w-[380px] text-[14px] text-ink-secondary">
                 {groupResponseHint(group, members, { jevOn: jevRoomRoutingOn(state.config) })}
               </div>
@@ -541,18 +573,21 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
           ) : hiddenCount > 0 || group.hasMore ? (
             <div ref={topSentinelRef} className="h-2 w-full pointer-events-none" aria-hidden="true" />
           ) : null}
-          <Transcript
-            group={group}
-            members={members}
-            locale={activeLocale()} localVoice={localSystemVoiceActive()}
-            messages={windowedMessages}
-            transcript={group.messages}
-            pinnedSignInIds={pinnedSignInIds}
-            emergingId={popping?.id}
-            unreadDividerId={unreadDivider.messageId}
-            unreadDividerFading={unreadDivider.fading}
-            onReply={selectReply}
-          />
+          <TranscriptImageQueueProvider threadId={group.threadId} messages={group.messages}>
+            <Transcript
+              group={group}
+              members={members}
+              locale={locale} localVoice={localSystemVoiceActive()}
+              messages={windowedMessages}
+              transcript={group.messages}
+              pinnedSignInIds={pinnedSignInIds}
+              emergingId={popping?.id}
+              unreadDividerId={unreadDivider.messageId}
+              unreadDividerFading={unreadDivider.fading}
+              timestampBelow={inForkPanel}
+              onReply={selectReply}
+            />
+          </TranscriptImageQueueProvider>
           {laterCount > 0 && (
             <div className="flex justify-center">
               <button
@@ -563,19 +598,21 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
               </button>
             </div>
           )}
-          {(speaker || presenceVisible) && (
+          {(shell || speaker || presenceVisible) && (
             <TurnPresence
               avatar={
                 <BotAvatar
                   bot={presenceSpeaker ?? { color: "green" }}
                   state={toolInFlight && !awaited ? "working" : "thinking"}
-                  size={36}
+                  size={shell ? 28 : 36}
                   forward={false}
                   lookAround={1}
                   trackPointer={false}
                 />
               }
+              simple={shell} close={shell} reserve={shell} className={shell ? TEAM_STACKED : undefined}
               visible={presenceVisible} threadId={group.threadId}
+              stepCount={advancedMode ? live.toolSteps : undefined}
               phrases={activity?.phrases}
               phase={activity?.phase}
               size={activity?.size} hover={activity?.hover} quiet={live.status && "quiet" in live.status ? live.status.quiet : undefined}
@@ -585,7 +622,7 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
             />
           )}
           <RoomQueueList group={group} members={members} />
-          {threadSpeaker && !group.dm && members.length > 1 && !group.holds?.[threadSpeaker.id] && (
+          {!shell && threadSpeaker && !group.dm && members.length > 1 && !group.holds?.[threadSpeaker.id] && (
             <div className="flex justify-start pl-12">
               <button
                 type="button"
@@ -605,10 +642,11 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
       <TranscriptAnnouncer threadKey={transcriptKey} snapshot={announcement} />
 
       {showJumpToLatest && (
-        <JumpToLatestButton onClick={jumpToLatest} style={{ bottom: composerDock.height }} />
+        <JumpToLatestButton onClick={jumpToLatest} style={{ bottom: composerDock.height + 8 }} />
       )}
 
       <div ref={composerDockRef} className="absolute inset-x-0 bottom-0 z-[2] chat-column-dock">
+      <GroupCallOverlay group={group} members={members} />
       <RoomComposer
         key={group.threadId}
         group={group}
@@ -617,11 +655,12 @@ export function GroupView({ group, inForkPanel = false, bare = false }: { group:
         onClearReply={clearReply}
         onConsumeReply={consumeReply}
         onRestoreReply={restoreReply}
+        replies={shell && inForkPanel}
       />
       <CitationSelectionToolbar
         key={`${group.id}:${group.threadId}`}
         viewportRef={scrollRef}
-        onAdd={(citation) => appendDraftAttachments(`group:${citation.source.ownerId}:${citation.source.threadId}`, [citation])}
+        onAdd={(citation, send) => addCitationToDraft(`group:${citation.source.ownerId}:${citation.source.threadId}`, citation, send)}
       />
       </div>
       </GlassScrollFrame>

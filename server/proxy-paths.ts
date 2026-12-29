@@ -13,18 +13,20 @@ export function resolveProxy(relative: string): string {
 export const SPAWNED_PROXIES = {
   harnessMcp: resolveProxy("harness-mcp-proxy"),
   localComputer: resolveProxy("local-computer-proxy"),
-  permission: resolveProxy("permission-proxy"),
   containerMcp: resolveProxy("container-mcp"),
   vpsContainerMcp: resolveProxy("vps-container-mcp"),
   agents: resolveProxy("drivers/agents-proxy"),
   dweb: resolveProxy("drivers/dweb-proxy"),
   connectors: resolveProxy("connector-proxy"),
   mcpGate: resolveProxy("mcp-gate"),
+  mcpEnv: resolveProxy("mcp-env-launcher"),
   mcpRemote: resolveProxy("mcp-remote-proxy"),
+  mcpStart: resolveProxy("mcp-start"),
   phone: resolveProxy("drivers/phone-proxy"),
   chatgptPlanToken: resolveProxy("drivers/chatgpt-plan-token-command"),
   hook: resolveProxy("hooks/omb-hook"),
   piMcpExtension: resolveProxy("drivers/pi-mcp-extension"),
+  nameLookup: resolveProxy("host/name-lookup-process"),
 } as const;
 
 // in the packaged app process.execPath is Electron — run the proxy as node

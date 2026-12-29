@@ -8,12 +8,13 @@ import { track } from "@/lib/analytics";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { importOutcome, localSetupImport, setupImportApi, skillsSummary, toolsSummary, type SetupImportClient } from "@/lib/setup-import";
-import { useStore } from "@/state/store";
+import { useStoreSelector } from "@/state/store-select";
 import { detectionCount, detectionSources, type SetupDetection, type SetupImportResult, type SetupSource } from "../../shared/setup-import";
 import { GrokBotMark } from "./GrokBotMark";
 import { HermesMark } from "./HermesMark";
 import { GrokMoveDialog } from "./lazy-screens";
 import { OpenClawMark } from "./OpenClawMark";
+import { CodexUserSkillsSwitch } from "./CodexUserSkillsSwitch";
 import { ClaudeMark, CodexMark, CursorMark, PresetProviderMark } from "./ProviderIcons";
 
 function SourceMarks({ sources }: { sources: readonly SetupSource[] }) {
@@ -245,13 +246,14 @@ export function GrokImportSection() {
   );
 }
 
-export function ImportSettings({ client = setupImportApi, children }: { client?: SetupImportClient; children?: ReactNode }) {
-  const { state } = useStore();
+export function ImportSettings({ client = setupImportApi, aiApps = true, children }: { client?: SetupImportClient; aiApps?: boolean; children?: ReactNode }) {
+  const cloudHome = useStoreSelector((s) => s.config?.cloudHome === true);
   if (useContext(SettingsLook)) {
     return (
       <SettingsRows>
         <GrokImportSection />
-        <AiAppsImport client={client} local={localSetupImport(state.config?.cloudHome === true)} />
+        {aiApps && <AiAppsImport client={client} local={localSetupImport(cloudHome)} />}
+        {aiApps && <CodexUserSkillsSwitch />}
         {children}
       </SettingsRows>
     );
@@ -259,7 +261,8 @@ export function ImportSettings({ client = setupImportApi, children }: { client?:
   return (
     <div className="flex flex-col gap-4">
       <GrokImportSection />
-      <AiAppsImport client={client} local={localSetupImport(state.config?.cloudHome === true)} />
+      <AiAppsImport client={client} local={localSetupImport(cloudHome)} />
+      <CodexUserSkillsSwitch />
       {children}
     </div>
   );

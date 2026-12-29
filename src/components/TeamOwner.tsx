@@ -6,7 +6,10 @@ import { Bell, Check } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { avatarMarks } from "@/lib/avatar-marks";
 import { t } from "@/lib/i18n";
-import { api, useStore, openThread, type Bot } from "@/state/store";
+import { botLineText } from "@/lib/transcript-derivations";
+import { api, openThread, type Bot } from "@/state/store";
+import { useStoreRef } from "@/state/store-ref";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { useShowThreads } from "@/lib/thread-preferences";
 import { askingWhom, ownerChanged, ownerOf, pictureOf, refreshNeedsYou, useTeamPeople, type TeamPeople, type TeamPerson } from "@/state/team-people";
 import type { NeedsYouItem } from "../../shared/today";
@@ -51,7 +54,7 @@ export function PersonFace({ person, size = 18 }: { person: TeamPerson; size?: n
 
 /** Changes a bot's owner. */
 export function OwnerPicker({ target, onClose }: { target: OwnerPickerTarget | null; onClose: () => void }) {
-  const { dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   const team = useTeamPeople();
   const motion = useHeldMenuMotion(target);
   const shown = motion.value;
@@ -130,19 +133,22 @@ export function NeedsYouTitle({ item, title }: { item: NeedsYouItem; title: stri
 
 /** One thing that needs this person, opening its conversation. */
 export function NeedsYouLine({ item, onOpened }: { item: NeedsYouItem; onOpened?: () => void }) {
-  const { state, dispatch } = useStore();
-  const showThreads = useShowThreads();
-  const botName = (botId: string) => state.bots.find((bot) => bot.id === botId)?.name ?? t("needsYou.aBot");
   const botId = "botId" in item ? item.botId : item.botIds[0]!;
+  const botName = useStoreSelector((s) => s.bots.find((bot) => bot.id === botId)?.name) ?? t("needsYou.aBot");
+  const store = useStoreRef();
+  const dispatch = useStoreDispatch();
+  const showThreads = useShowThreads();
   const title = item.kind === "message" ? t("needsYou.message", { name: item.from })
-    : item.kind === "question" ? t("needsYou.asking", { bot: botName(botId) }) : t("needsYou.fix", { bot: botName(botId) });
-  const text = "text" in item ? item.text : "";
+    : item.kind === "question" ? t("needsYou.asking", { bot: botName }) : t("needsYou.fix", { bot: botName });
+  // A usage limit, an approval or a refused-events line is stored in English with the code it translates by, as the chat reads it.
+  const text = "text" in item ? botLineText(item) : "";
   return <button type="button" role="menuitem"
     onClick={() => {
       onOpened?.();
       if (!item.threadId) return;
-      openThread(dispatch, { botId, threadId: item.threadId }, state, showThreads);
-      if (item.kind === "message") readConversation(state.groups, botId, item.threadId);
+      const latest = store.state();
+      openThread(dispatch, { botId, threadId: item.threadId }, latest, showThreads);
+      if (item.kind === "message") readConversation(latest.groups, botId, item.threadId);
     }}
     className="flex w-full flex-col items-start rounded-md px-2 py-1.5 text-left hover:bg-menu-hover">
     <NeedsYouTitle item={item} title={title} />
@@ -185,8 +191,7 @@ export function NeedsYouButton({ compact = false }: { compact?: boolean }) {
 /** Above an open question or approval in a shared team chat: whose answer it waits for. */
 export function AskingLine({ botId, threadId }: { botId: string; threadId: string }) {
   const team = useTeamPeople();
-  const { state } = useStore();
-  const bot = state.bots.find((candidate) => candidate.id === botId);
+  const bot = useStoreSelector((s) => s.bots.find((candidate) => candidate.id === botId));
   if (!team || !bot) return null;
   const person = askingWhom(bot, bot.tasks?.find((task) => task.threadId === threadId), team);
   if (!person) return null;

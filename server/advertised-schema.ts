@@ -1,7 +1,7 @@
 // A tool's input schema as a model is shown it, with the JSON that says nothing to the model left out. Calls are still
 // checked against the tool's own full schema, so every rule here either keeps what the schema accepts or only leaves out
 // a form the handler still takes:
-//   - `additionalProperties: true` is the default;
+//   - `additionalProperties: true` is the default, and `false` tells a model nothing where no property is offered;
 //   - a `minimum`/`maximum` at JavaScript's safe-integer limit bounds nothing a model would send;
 //   - an `anyOf` whose only key is `anyOf`, inside another, is the same choice flattened;
 //   - a string branch marked `contentMediaType: application/json` beside other branches is the same value written as JSON
@@ -10,7 +10,10 @@
 //   - an `anyOf` left with one branch is that branch;
 //   - objects told apart by one property with a single fixed value each (a tagged union) become one object: the tag lists
 //     every value, each other property is offered once, and only what every branch requires stays required. Each tag's own
-//     required fields are then checked by the handler, not shown.
+//     required fields are then checked by the handler, not shown;
+//   - an `enum` holding anything but strings, which Gemini rejects in a function declaration: the field keeps its type.
+//     From pingdotgg/t3code@167c6ee632, apps/server/src/mcp/advertisedJsonSchema.ts:24-26, MIT License, Copyright (c)
+//     2026 T3 Tools Inc. (full text in third_party/t3-code/LICENSE).
 type Json = Record<string, unknown>;
 
 function isObject(value: unknown): value is Json {
@@ -62,10 +65,13 @@ function compact(node: unknown, optional: boolean): unknown {
   if (Array.isArray(node)) return node.map((item) => compact(item, false));
   if (!isObject(node)) return node;
   const required = new Set(Array.isArray(node.required) ? node.required : []);
+  const offersNothing = isObject(node.properties) && Object.keys(node.properties).length === 0;
   let result: Json = {};
   for (const [key, value] of Object.entries(node)) {
-    if (key === "additionalProperties" && value === true) continue;
+    if (key === "additionalProperties" && (value === true || (value === false && offersNothing))) continue;
     if (SAFE_BOUNDS[key] === value) continue;
+    // Gemini rejects a function declaration whose enum holds anything but strings; the handler still checks the value.
+    if (key === "enum" && Array.isArray(value) && value.some((item) => typeof item !== "string")) continue;
     // Values, not schemas: copied as they are.
     if (key === "enum" || key === "const" || key === "default" || key === "examples" || key === "required") result[key] = value;
     else if (key === "properties" && isObject(value)) {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { addHeldSecretScrubber, HELD_SECRET_MASK } from "../shared/redact.ts";
 import { buildTurnDigest, digestPromptLine, renderDigest, type TurnDigest } from "./digest.ts";
 import type { MemoryJournalEntry } from "./memory-journal.ts";
 import type { Message } from "./store.ts";
@@ -29,6 +30,14 @@ const base = {
 };
 
 describe("buildTurnDigest", () => {
+  it("masks the digest for its own bot only", () => {
+    const remove = addHeldSecretScrubber((text, botId) => botId === "dev" ? text.replaceAll("apple", HELD_SECRET_MASK) : text);
+    try {
+      expect(buildTurnDigest({ ...base, reply: "The word is apple.", activities: [], memory: [] }).reply).toBe(`The word is ${HELD_SECRET_MASK}.`);
+      expect(buildTurnDigest({ ...base, botId: "other", reply: "The word is apple.", activities: [], memory: [] }).reply).toBe("The word is apple.");
+    } finally { remove(); }
+  });
+
   it("counts tool calls by name with failures, keeping one sample per tool", () => {
     const d = buildTurnDigest({
       ...base,
@@ -146,6 +155,13 @@ describe("buildTurnDigest", () => {
     expect(renderDigest(d)).not.toMatch(loneSurrogate);
   });
 
+  it("drops a teammate-report envelope the reply opens with", () => {
+    const envelope = '{"bot":"Atlas","task":"Check the export","status":"completed","result":"3 rows. Then stop."}';
+    const d = buildTurnDigest({ ...base, activities: [], memory: [], reply: `${envelope}\nThe export looks fine.` });
+    expect(d.reply).toBe("The export looks fine.");
+    expect(renderDigest(d)).not.toContain(envelope);
+  });
+
   it("masks a credential the reply repeats, as the stored reply is masked", () => {
     const secret = `${"whsec" + "_"}${"a1B2c3D4".repeat(5)}`;
     const d = buildTurnDigest({ ...base, activities: [], memory: [], reply: `Connected the watcher to http://127.0.0.1:8800/hooks/wh_abc/${secret}. Done.` });
@@ -158,6 +174,14 @@ describe("buildTurnDigest", () => {
     const d = buildTurnDigest({ ...base, activities: [], memory: [], files: { changed, added: [], deleted: [] } });
     expect(d.files?.changed).toHaveLength(20);
     expect(d.files?.truncated).toBe(10);
+  });
+
+  it("says a turn's files are kept only when every path is listed whole", () => {
+    const kept = (files: { changed: string[]; truncated?: number }) => buildTurnDigest({ ...base, activities: [], memory: [], files: { added: [], deleted: [], ...files, kept: true } }).files?.kept;
+    expect(kept({ changed: ["src/a.ts"] })).toBe(true);
+    expect(kept({ changed: Array.from({ length: 21 }, (_, i) => `src/file${i}.ts`) })).toBeUndefined();
+    expect(kept({ changed: ["src/a.ts"], truncated: 2 })).toBeUndefined();
+    expect(kept({ changed: ["a".repeat(600)] })).toBeUndefined();
   });
 
   it("bounds stored metadata as well as the rendered paragraph without splitting emoji", () => {
@@ -220,6 +244,12 @@ describe("digestPromptLine", () => {
     expect(line.endsWith("]")).toBe(true);
     expect(line).not.toContain("\n");
   });
+
+  it("tells the bot that a turn failed, but not why where an outside caller could have it repeated", () => {
+    const failed: TurnDigest = { ...base, tools: [], memory: [], reply: "", error: "OpenAI HTTP 401: Incorrect API key provided: sk-fixt**-key" };
+    expect(digestPromptLine(failed, "Dev")).toContain("turn failed: OpenAI HTTP 401: Incorrect API key");
+    expect(digestPromptLine(failed, "Dev", true)).toMatch(/^\[What Dev did in an earlier turn: · turn failed: the cause is not shown here · /);
+  });
 });
 
 describe("coverageForDriver", () => {
@@ -231,7 +261,7 @@ describe("coverageForDriver", () => {
     expect(coverageForDriver("claudeAgent")).toBe("none");
     expect(coverageForDriver("claudeAgent", false, true)).toBe("preview");
     expect(coverageForDriver("codex", false, true)).toBe("preview");
-    expect(coverageForDriver("grokAgent", false, true)).toBe("preview");
+    expect(coverageForDriver("grokBuild", false, true)).toBe("preview");
     expect(coverageForDriver("piAgent", false, true)).toBe("preview");
     expect(coverageForDriver("claudeAgent", true)).toBe("full");
     expect(coverageForDriver("grok", true)).toBe("full");

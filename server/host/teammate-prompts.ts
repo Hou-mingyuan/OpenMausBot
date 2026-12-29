@@ -3,6 +3,7 @@
 import type { PersonWait } from "../../shared/person-wait.ts";
 import { chiefLevel } from "../chief-level.ts";
 import type { HandoffView } from "../coordinator.ts";
+import type { PeerDeliveryOutcome } from "../peer-delivery.ts";
 import { escapeNotes } from "../peer-provenance.ts";
 import { canManage } from "../peer-roster.ts";
 import type { BotRecord, Store } from "../store.ts";
@@ -29,8 +30,16 @@ export interface TeammatePromptDeps {
 }
 
 /** What a coordinate_bots call tells the bot to do next. */
-export function coordinateResultMessage(reply: "none" | "poll" | "resume", answeredOnly: boolean): string {
-  if (reply === "none") return "Sent one way. Nothing comes back and nothing resumes you; continue your turn.";
+export function coordinateResultMessage(reply: "none" | "poll" | "resume", answeredOnly: boolean,
+  outcomes: readonly PeerDeliveryOutcome[]): string {
+  if (reply === "none") {
+    const queued = outcomes.includes("queued");
+    if (outcomes.includes("indeterminate")) return `Check the receipts for unconfirmed additions. Do not resend them.${queued ? " Some work is queued." : ""} Nothing comes back and nothing resumes you. Continue your turn.`;
+    if (!queued) return "Sent one way. Nothing comes back and nothing resumes you; continue your turn.";
+    return outcomes.includes("injected")
+      ? "Sent one way, and some work is queued. Nothing comes back and nothing resumes you; continue your turn."
+      : "Queued one way. Nothing comes back and nothing resumes you; continue your turn.";
+  }
   if (answeredOnly) return "Answered for the person. Nothing from this call comes back or resumes you; continue your turn and tell the person what you answered.";
   return reply === "poll"
     ? "Handed to the coordinator. Read each result with assignment_status (id: a receipt's requestId, or rootId for the whole call), long-polling with wait_ms."
@@ -92,5 +101,9 @@ export function createTeammatePrompts(deps: TeammatePromptDeps) {
     return ` Teammates you manage wait on the person's answer to these questions: ${JSON.stringify(waiting)}. When the person gives you an answer or asks you to answer one${deps.fullAccess(bot.id, threadId) ? ", or you know the answer for certain" : ""}, send it to that teammate with coordinate_bots with its threadId as thread: it answers the question there for the person, who can still change it. Otherwise tell the person which thread asks; never guess an answer.${said}`;
   }
 
-  return { outstanding, unattendedWork, personBehind, actsForPerson, questions };
+  function inbox(bot: BotRecord, threadId: string): string {
+    return actsForPerson(bot, threadId) ? "Read each incoming message separately, including numbered messages that arrive together. Keep related messages together; do not turn each line into a new job. Answer ordinary questions here. Use separate coordinate_bots calls with thread: new for genuinely independent work; dispatch it without waiting for outstanding jobs. Pass an answer to a waiting question through coordinate_bots with its answers ID or exact threadId, without amend. For changes to the work itself, use quoted context, exact task names and the active work list; pass them to only that assignment with amend: true and its exact threadId, including receipts from earlier in this turn. When it is genuinely unclear which task a change belongs to, ask one specific question, but still handle unrelated requests. Never claim an update was accepted unless the receipt says so." : "";
+  }
+
+  return { outstanding, unattendedWork, personBehind, actsForPerson, questions, inbox };
 }
